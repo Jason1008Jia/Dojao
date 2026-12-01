@@ -278,172 +278,23 @@ function loadSqlCatalogSchemas(catalog) {
         });
 }
 
-/** 表引用位置的关键字（其后紧跟的标识符是表名）。 */
-var SQL_TABLE_REF_KEYWORDS = {
-    from: 1, join: 1, into: 1, update: 1, table: 1, truncate: 1, describe: 1
-};
-/** 结束表引用列表（FROM 子句的其余部分）的关键字。 */
-var SQL_TABLE_REF_END_KEYWORDS = {
-    where: 1, group: 1, having: 1, order: 1, limit: 1, union: 1, intersect: 1,
-    except: 1, qualify: 1, window: 1, on: 1, using: 1, set: 1, values: 1
-};
-/** 表名前后可能出现但从不是表名的关键字（`CREATE TABLE IF NOT EXISTS db.t` / `INSERT INTO TABLE db.t`）。 */
-var SQL_TABLE_REF_SKIP_KEYWORDS = { if: 1, not: 1, exists: 1, only: 1, table: 1 };
-
 /**
- * 把编辑器 SQL 里的两段式表引用补全成三段式。
+ * 把编辑器 SQL 里的两段式表引用补全成三段式（当前 catalog）。
  *
- * <p>只改「表引用位置」且第一段命中当前 catalog 的真实 schema 的两段名；字符串、注释、
- * 引号标识符内的文本原样保留。三段式（含更多段）不动，因此全限定的 SQL 完全不受影响。</p>
+ * <p>词法切分与各语句形态的状态机在 {@code sql-catalog-qualify.js} 的
+ * {@code completeCatalogQualifiersFor(sql, catalog, schemas)}；这里只负责取
+ * 「当前 catalog + 该 catalog 的 schema 列表」。</p>
  *
- * @param {string} sql 用户书写的 SQL（可能是批量：按分号分隔）
- * @return {string} 补全后的 SQL；无 catalog / 无 schema 信息时原样返回
+ * @param {string} sql 用户书写的 SQL（可能按分号分成多条）
+ * @return {string} 补全后的 SQL；未选 catalog / schema 列表不可用时原样返回
  */
 function completeCatalogQualifiers(sql) {
-    var text = String(sql || '');
     var catalog = sqlCatalogSelection();
+    var text = String(sql || '');
     if (!catalog) return text;
     var schemas = sqlCatalogSchemas[catalog];
     if (!schemas || !schemas.length) return text;
-    var schemaSet = {};
-    schemas.forEach(function (s) { schemaSet[String(s).toLowerCase()] = 1; });
-    var catalogLower = catalog.toLowerCase();
-
-    var tokens = tokenizeSqlText(text);
-    var inFrom = false;      // 是否处在 FROM 的表引用列表里（逗号后是下一张表）
-    var expectTable = false; // 下一个标识符是否就是表名
-    var sawSelect = false;   // 当前括号层是否见过 SELECT：只有「语句里的 FROM」才是表引用
-    var lastIdent = '';      // 上一个标识符（`DELETE FROM` 的 FROM 前面是 delete）
-    var stack = [];          // 括号栈：进子查询时保存外层状态
-    var inserts = [];        // 待插入 `catalog.` 的位置（第一段表名的起始 offset）
-
-    for (var i = 0; i < tokens.length; i++) {
-        var t = tokens[i];
-        if (t.type === 'punct') {
-            if (t.text === '(') {
-                stack.push({ inFrom: inFrom, expectTable: expectTable, sawSelect: sawSelect });
-                inFrom = false;
-                expectTable = false;
-                sawSelect = false;
-            } else if (t.text === ')') {
-                var outer = stack.pop();
-                inFrom = outer ? outer.inFrom : false;
-                sawSelect = outer ? outer.sawSelect : false;
-                expectTable = false;    // ')' 后面跟的是派生表别名，不是表名
-            } else if (t.text === ',') {
-                if (inFrom) expectTable = true;
-            } else if (t.text === ';') {
-                inFrom = false;
-                expectTable = false;
-                sawSelect = false;
-                lastIdent = '';
-            }
-            continue;
-        }
-        if (t.type !== 'ident') continue;   // 字符串 / 引号标识符：不参与补全
-        var low = t.text.toLowerCase();
-
-        if (expectTable) {
-            if (SQL_TABLE_REF_SKIP_KEYWORDS[low]) continue;
-            // 收集表名的各段：a[.b[.c…]]
-            var j = i + 1;
-            var parts = 1;
-            while (j + 1 < tokens.length && tokens[j].type === 'punct' && tokens[j].text === '.'
-                    && tokens[j + 1].type === 'ident') {
-                parts++;
-                j += 2;
-            }
-            expectTable = false;
-            if (parts === 2) {
-                var first = t.text.toLowerCase();
-                if (first !== catalogLower && schemaSet[first]) inserts.push(t.start);
-            }
-            i = j - 1;   // parts 段已消费（含点号）
-            continue;
-        }
-
-        if (low === 'select') sawSelect = true;
-
-        if (SQL_TABLE_REF_KEYWORDS[low]) {
-            // ★ FROM 有两种：语句级 `SELECT … FROM t` / `DELETE FROM t` 才是表引用；
-            //   函数内部的 `TRIM(x FROM col)` / `EXTRACT(year FROM col)` 不是 —— 误判会把
-            //   `FROM col` 后面的列引用补成 catalog.schema.col。以此二判据区分。
-            var isTableFrom = low !== 'from' || sawSelect || lastIdent === 'delete';
-            if (isTableFrom) {
-                if (low === 'from' || low === 'join') inFrom = true;
-                expectTable = true;
-            }
-            lastIdent = low;
-            continue;
-        }
-        if (SQL_TABLE_REF_END_KEYWORDS[low]) {
-            inFrom = false;
-            expectTable = false;
-        }
-        lastIdent = low;
-    }
-
-    if (!inserts.length) return text;
-    inserts.sort(function (a, b) { return b - a; });
-    var out = text;
-    for (var k = 0; k < inserts.length; k++) {
-        out = out.slice(0, inserts[k]) + catalog + '.' + out.slice(inserts[k]);
-    }
-    return out;
-}
-
-/**
- * 轻量 SQL 词法切分：只区分「标识符 / 标点 / 其它（字符串、引号标识符）」，
- * 字符串与 `--`、`/* *\/` 注释整段吞掉——补全绝不能改到它们的内容。
- *
- * @return {Array<{type:string, text:string, start:number, end:number}>}
- */
-function tokenizeSqlText(text) {
-    var out = [];
-    var i = 0;
-    var n = text.length;
-    function isIdentStart(ch) { return /[A-Za-z_]/.test(ch); }
-    function isIdentPart(ch) { return /[A-Za-z0-9_$]/.test(ch); }
-
-    while (i < n) {
-        var ch = text.charAt(i);
-        if (/\s/.test(ch)) { i++; continue; }
-        if (ch === '-' && text.charAt(i + 1) === '-') {
-            i += 2;
-            while (i < n && text.charAt(i) !== '\n') i++;
-            continue;
-        }
-        if (ch === '/' && text.charAt(i + 1) === '*') {
-            i += 2;
-            while (i < n && !(text.charAt(i) === '*' && text.charAt(i + 1) === '/')) i++;
-            i = Math.min(n, i + 2);
-            continue;
-        }
-        if (ch === "'" || ch === '"' || ch === '`' || ch === '[') {
-            var close = ch === '[' ? ']' : ch;
-            var qs = i++;
-            while (i < n) {
-                if (text.charAt(i) === close) {
-                    // `''` / `""` / `` `` `` 为转义，继续吞
-                    if (close !== ']' && text.charAt(i + 1) === close) { i += 2; continue; }
-                    i++;
-                    break;
-                }
-                i++;
-            }
-            out.push({ type: 'other', text: text.slice(qs, i), start: qs, end: i });
-            continue;
-        }
-        if (isIdentStart(ch)) {
-            var s = i++;
-            while (i < n && isIdentPart(text.charAt(i))) i++;
-            out.push({ type: 'ident', text: text.slice(s, i), start: s, end: i });
-            continue;
-        }
-        out.push({ type: 'punct', text: ch, start: i, end: i + 1 });
-        i++;
-    }
-    return out;
+    return completeCatalogQualifiersFor(text, catalog, schemas);
 }
 
 /**

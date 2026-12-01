@@ -57,6 +57,21 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
      */
     private static final int READ_MAX_BLOCK_SIZE = 4096;
 
+    /**
+     * 读方向一致性设置（追加到读查询的 {@code SETTINGS} 子句）。
+     *
+     * <p>CK 的 Distributed 表默认按负载随机挑副本：同一张表的「范围探测（MIN/MAX）」
+     * 与数据分片可能落在<b>不同状态的副本</b>上 —— 探测算出的上界偏小，超出部分的分片
+     * 不存在，扫描<b>静默少行</b>（反连接 {@code WHERE b.pid IS NULL} 会把存在的数据
+     * 误报成对端缺失，线上已出现过该事故）。{@code load_balancing='in_order'} 固定按
+     * 配置顺序取副本，保证同一连接上的探测与所有分片读到同一份视图。</p>
+     *
+     * <p>注意：这不能消除<b>异步复制本身</b>的滞后窗口（刚写入 b 的数据此时去反连接仍可能
+     * 读不到）。需要「读己之写」时应在集群侧开启 quorum 写入 / sequential consistency。
+     * 非 Replicated 表 / 单机 CK 上该设置无副作用。</p>
+     */
+    private static final String READ_CONSISTENCY_SETTINGS = ", load_balancing='in_order'";
+
     /** 此连接器的 catalog 名称（对外暴露的 catalog 标识）。 */
     private final String catalogName;
 
@@ -820,7 +835,8 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
             sql.append(" OFFSET ").append(request.offset());
         }
         // 服务端块大小必须显式压小，见 READ_MAX_BLOCK_SIZE（宽行表按默认块解码 = 爆 Java 堆）
-        sql.append(" SETTINGS max_block_size=").append(READ_MAX_BLOCK_SIZE);
+        sql.append(" SETTINGS max_block_size=").append(READ_MAX_BLOCK_SIZE)
+                .append(READ_CONSISTENCY_SETTINGS);
         return sql.toString();
     }
 
@@ -871,9 +887,13 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
     // ==================== 分区探针（平行 TableScan 用） ====================
 
     /**
-     * 取表可用的范围分区键：读取 {@code system.tables.primary_key}，仅当其为<b>单一裸数值列</b>
+     * 取表可用的范围分区键：读取 {@code system.tables.primary_key}，仅当其为<b>单一裸整型列</b>
      * （无逗号 / 括号 / 表达式）时返回。ClickHouse 的 MergeTree 主键常是 {@code tuple()}（空）或
      * 复合表达式，此类一律返回空，交由下游兜底。
+     *
+     * <p><b>只认整型</b>：范围切分用 {@code long} 表达边界（{@link #getPartitionKeyRange} 走
+     * {@code rs.getLong}），Float / Decimal 的小数部分会被截断 ⇒ 范围间出现缝隙，缝隙里的行
+     * <b>静默漏读</b>（反连接会把它们误报成「对端缺失」）。</p>
      */
     @Override
     public Optional<String> getPartitionKey(String schema, String table) {
@@ -891,7 +911,7 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
                         || pk.indexOf(' ') >= 0) {
                     return Optional.empty();
                 }
-                return isNumericColumn(schema, table, pk) ? Optional.of(pk) : Optional.empty();
+                return isIntegerColumn(schema, table, pk) ? Optional.of(pk) : Optional.empty();
             }
         } catch (SQLException e) {
             return Optional.empty();
@@ -912,14 +932,21 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
         return 0;
     }
 
-    /** 分区键列的最小/最大值（用于范围分区）。 */
+    /**
+     * 分区键列的最小/最大值（用于范围分区）。
+     *
+     * <p>必须与数据分片读用同一套一致性设置：范围若是从滞后副本算出的，{@code MIN/MAX} 会
+     * 偏小 —— 落在旧 max 之外的新行没有任何分片覆盖，扫描<b>静默少行</b>（反连接误报的
+     * 另一条路径）。</p>
+     */
     @Override
     public long[] getPartitionKeyRange(String schema, String table, String pkColumn) {
         try (Connection conn = getConnection();
              Statement stmt = conn.createStatement();
              ResultSet rs = stmt.executeQuery(
                      "SELECT MIN(" + quoteIdent(pkColumn) + "), MAX(" + quoteIdent(pkColumn) + ")"
-                     + " FROM " + quoteIdent(schema) + "." + quoteIdent(table))) {
+                     + " FROM " + quoteIdent(schema) + "." + quoteIdent(table)
+                     + " SETTINGS" + READ_CONSISTENCY_SETTINGS)) {
             if (rs.next()) {
                 return new long[]{rs.getLong(1), rs.getLong(2)};
             }
@@ -930,7 +957,8 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
         return new long[]{0, 0};
     }
 
-    private boolean isNumericColumn(String schema, String table, String column) {
+    /** 是否可作范围切分键的<b>整型</b>列（取舍见 {@link #isIntegerType}）。 */
+    private boolean isIntegerColumn(String schema, String table, String column) {
         try (Connection conn = getConnection();
              PreparedStatement ps = conn.prepareStatement(
                      "SELECT type FROM system.columns"
@@ -940,15 +968,21 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
             ps.setString(3, column);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) return false;
-                return isNumericType(rs.getString(1));
+                return isIntegerType(rs.getString(1));
             }
         } catch (SQLException e) {
             return false;
         }
     }
 
-    /** 是否数值类型（剥掉 Nullable(...) 包装后按前缀判定）。 */
-    private static boolean isNumericType(String chType) {
+    /**
+     * 是否可用 {@code long} 无损表达取值范围的整型（剥掉 {@code Nullable(...)} 包装后判定）。
+     *
+     * <p><b>只认 int8/16/32/64、uint8/16/32 与 bool。</b>Float / Decimal 有小数部分，
+     * 范围边界走 {@code rs.getLong} 会截断 —— 分段之间出现缝隙，缝隙里的行<b>静默漏读</b>；
+     * uint64/128/256 可超出 {@code long} 的表示范围，同样拒绝。</p>
+     */
+    private static boolean isIntegerType(String chType) {
         if (chType == null) return false;
         String t = chType.trim();
         while (t.startsWith("Nullable(") && t.endsWith(")")) {
@@ -957,42 +991,57 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
         String base = t.toLowerCase(Locale.ROOT);
         int paren = base.indexOf('(');
         if (paren > 0) base = base.substring(0, paren).trim();
-        return base.startsWith("int") || base.startsWith("uint")
-                || base.startsWith("float") || base.startsWith("decimal")
-                || base.equals("bool") || base.equals("boolean");
+        return switch (base) {
+            case "int8", "int16", "int32", "int64",
+                 "uint8", "uint16", "uint32",
+                 "bool", "boolean" -> true;
+            default -> false;
+        };
     }
 
-    // ==================== 并行扫描分区（主键 → 数值列 → LIMIT/OFFSET 兜底） ====================
+    private static boolean isNullableType(String chType) {
+        return chType != null && chType.trim().startsWith("Nullable(");
+    }
+
+    /** 范围切分键；{@code nullable} 为真时必须补一个 {@code IS NULL} 分片，否则 NULL 行漏读。 */
+    private record IntegerColumn(String name, boolean nullable) {}
+
+    // ==================== 并行扫描分区（主键整型 → 任意整型列） ====================
 
     /**
-     * 分区策略：主键范围分区优先；无主键时依次回退
-     * <ol>
-     *   <li>数值列范围分区：找第一个数值列（优先 NOT NULL），MIN/MAX 范围均分；</li>
-     *   <li>LIMIT/OFFSET 均分：无任何数值列的最后兜底。</li>
-     * </ol>
+     * 分区策略：主键可做整型范围切分则用主键，否则找第一个整型列做范围切分；都没有则返回空，
+     * 由调用方退化为<b>单切片整表扫描</b>。
+     *
+     * <p><b>为什么砍掉 LIMIT/OFFSET 兜底。</b>无 {@code ORDER BY} 的
+     * {@code LIMIT n OFFSET m} 在 Distributed 表上不保证稳定顺序（多分片合并 + 并行读），
+     * 各分页之间可能<b>漏行或重行</b>且不报错 —— 反连接会把漏掉的对端行误报成「缺失」。
+     * 单切片扫描的正确性由 CK 服务端自身的并行执行保证，只损失客户端侧的分片并行度。</p>
+     *
+     * <p><b>NULL 行必须单独兜。</b>{@code col >= a AND col <= b} 对 NULL 恒不成立，可空列的
+     * 范围分片天然覆盖不到 NULL 行；不补 {@code col IS NULL} 分片就会静默少行。</p>
      */
     @Override
     public List<ReadRequest> planParallelScan(ReadRequest request, int parallelism) {
-        List<ReadRequest> pkPartitions = DojaoConnector.super.planParallelScan(request, parallelism);
-        if (!pkPartitions.isEmpty()) return pkPartitions;
-        List<ReadRequest> colPartitions = planNumericColumnPartitions(request, parallelism);
-        if (!colPartitions.isEmpty()) return colPartitions;
-        return planLimitOffsetPartitions(request, parallelism);
-    }
-
-    /** 兜底 1：找数值列做 MIN/MAX 范围分区。 */
-    private List<ReadRequest> planNumericColumnPartitions(ReadRequest request, int parallelism) {
         if (parallelism <= 1 || request.limit() > 0 || request.offset() > 0) return List.of();
-        Optional<String> numericCol = findNumericColumn(request.schema(), request.table());
-        if (numericCol.isEmpty()) return List.of();
-        long[] range = getPartitionKeyRange(request.schema(), request.table(), numericCol.get());
+        List<ReadRequest> pkPartitions = DojaoConnector.super.planParallelScan(request, parallelism);
+        if (!pkPartitions.isEmpty()) {
+            Optional<String> pk = getPartitionKey(request.schema(), request.table());
+            if (pk.isPresent() && isNullableColumn(request.schema(), request.table(), pk.get())) {
+                return withNullPartition(request, pk.get(), pkPartitions);
+            }
+            return pkPartitions;
+        }
+        Optional<IntegerColumn> col = findIntegerColumn(request.schema(), request.table());
+        if (col.isEmpty()) return List.of();
+        long[] range = getPartitionKeyRange(request.schema(), request.table(), col.get().name());
         if (range[0] >= range[1]) return List.of();
-        return DojaoConnector.splitRangePartitions(request, numericCol.get(),
+        List<ReadRequest> parts = DojaoConnector.splitRangePartitions(request, col.get().name(),
                 range[0], range[1], parallelism);
+        return col.get().nullable() ? withNullPartition(request, col.get().name(), parts) : parts;
     }
 
-    /** 找第一个数值列：优先 NOT NULL（type 无 Nullable(...) 包装，最接近隐式主键），否则任意数值列。 */
-    private Optional<String> findNumericColumn(String schema, String table) {
+    /** 找第一个整型列：优先 NOT NULL（type 无 Nullable(...) 包装，最接近隐式主键），否则任意整型列。 */
+    private Optional<IntegerColumn> findIntegerColumn(String schema, String table) {
         try (Connection conn = getConnection();
              PreparedStatement ps = conn.prepareStatement(
                      "SELECT name, type FROM system.columns"
@@ -1001,52 +1050,55 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
             ps.setString(1, schema);
             ps.setString(2, table);
             try (ResultSet rs = ps.executeQuery()) {
-                String firstNumeric = null;
+                IntegerColumn firstNullable = null;
                 while (rs.next()) {
                     String type = rs.getString("type");
-                    if (!isNumericType(type)) continue;
-                    String col = rs.getString("name");
-                    if (type != null && !type.startsWith("Nullable(")) return Optional.of(col);
-                    if (firstNumeric == null) firstNumeric = col;
+                    if (!isIntegerType(type)) continue;
+                    String column = rs.getString("name");
+                    if (!isNullableType(type)) {
+                        return Optional.of(new IntegerColumn(column, false));
+                    }
+                    if (firstNullable == null) {
+                        firstNullable = new IntegerColumn(column, true);
+                    }
                 }
-                return firstNumeric == null ? Optional.empty() : Optional.of(firstNumeric);
+                return Optional.ofNullable(firstNullable);
             }
         } catch (SQLException e) {
             return Optional.empty();
         }
     }
 
-    /** 兜底 2：LIMIT/OFFSET 均分（COUNT 带过滤条件，否则过滤后行数偏小导致漏数据）。 */
-    private List<ReadRequest> planLimitOffsetPartitions(ReadRequest request, int parallelism) {
-        if (parallelism <= 1 || request.limit() > 0 || request.offset() > 0) return List.of();
-        long total = countFilteredRows(request);
-        if (total <= 0) return List.of();
-        long step = total / parallelism + (total % parallelism == 0 ? 0 : 1);
-        List<ReadRequest> parts = new ArrayList<>();
-        for (int i = 0; i < parallelism; i++) {
-            long offset = (long) i * step;
-            if (offset >= total) break;
-            long limit = Math.min(step, total - offset);
-            parts.add(new ReadRequest(request.catalog(), request.schema(), request.table(),
-                    request.columns(), request.filterExpression(), offset, limit));
+    /** 指定列是否可空（查询失败时按可空处理 —— 多补一个空分片无害，少补会漏行）。 */
+    private boolean isNullableColumn(String schema, String table, String column) {
+        try (Connection conn = getConnection();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT type FROM system.columns"
+                     + " WHERE database = ? AND table = ? AND name = ?")) {
+            ps.setString(1, schema);
+            ps.setString(2, table);
+            ps.setString(3, column);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return false;
+                return isNullableType(rs.getString(1));
+            }
+        } catch (SQLException e) {
+            return true;
         }
-        return parts;
     }
 
-    /** 带过滤条件的行数统计（LIMIT/OFFSET 分区用）。 */
-    private long countFilteredRows(ReadRequest request) {
-        StringBuilder sql = new StringBuilder("SELECT count() FROM ")
-                .append(quoteIdent(request.schema())).append(".").append(quoteIdent(request.table()));
-        request.filterExpression().ifPresent(f -> sql.append(" WHERE ").append(f));
-        try (Connection conn = getConnection();
-             Statement stmt = conn.createStatement();
-             ResultSet rs = stmt.executeQuery(sql.toString())) {
-            if (rs.next()) return rs.getLong(1);
-        } catch (SQLException e) {
-            throw new RuntimeException("Failed to count rows: "
-                    + request.schema() + "." + request.table(), e);
-        }
-        return 0;
+    /** 追加 {@code col IS NULL} 分片（覆盖范围谓词够不着的 NULL 行，与范围分片不重叠）。 */
+    private static List<ReadRequest> withNullPartition(ReadRequest request, String column,
+                                                       List<ReadRequest> parts) {
+        String nullFilter = quoteIdent(column) + " IS NULL";
+        String merged = request.filterExpression()
+                .map(f -> "(" + f + ") AND (" + nullFilter + ")")
+                .orElse(nullFilter);
+        List<ReadRequest> out = new ArrayList<>(parts.size() + 1);
+        out.addAll(parts);
+        out.add(new ReadRequest(request.catalog(), request.schema(), request.table(),
+                request.columns(), Optional.of(merged), request.offset(), request.limit()));
+        return out;
     }
 
     // ==================== 数据写入（Arrow → JDBC）====================

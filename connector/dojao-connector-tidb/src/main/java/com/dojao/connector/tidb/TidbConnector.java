@@ -804,14 +804,14 @@ public class TidbConnector implements DojaoConnector, OverwriteEnable {
     // ==================== 分区探针（平行 TableScan 用） ====================
 
     /**
-     * 获取表的主键列名。仅返回单列数值型主键（适合范围分区）。
-     * 若为联合主键或非数值型，返回 {@code Optional.empty()}。
+     * 获取表的主键列名。仅返回单列<b>整型</b>主键（适合范围分区）。
+     * 若为联合主键、非整型或 unsigned bigint（可能超出 long），返回 {@code Optional.empty()}。
      */
     @Override
     public Optional<String> getPartitionKey(String schema, String table) {
         try (Connection conn = getConnection();
              PreparedStatement ps = conn.prepareStatement(
-                 "SELECT kc.COLUMN_NAME, c.DATA_TYPE"
+                 "SELECT kc.COLUMN_NAME, c.DATA_TYPE, c.COLUMN_TYPE"
                  + " FROM information_schema.KEY_COLUMN_USAGE kc"
                  + " JOIN information_schema.COLUMNS c"
                  + "   ON c.TABLE_SCHEMA = kc.TABLE_SCHEMA"
@@ -827,7 +827,8 @@ public class TidbConnector implements DojaoConnector, OverwriteEnable {
                 int count = 0;
                 while (rs.next()) {
                     count++;
-                    if (count == 1 && isNumericType(rs.getString("DATA_TYPE"))) {
+                    if (count == 1 && isIntegerType(rs.getString("DATA_TYPE"),
+                            rs.getString("COLUMN_TYPE"))) {
                         pkCol = rs.getString("COLUMN_NAME");
                     }
                 }
@@ -870,101 +871,99 @@ public class TidbConnector implements DojaoConnector, OverwriteEnable {
         return new long[]{0, 0};
     }
 
-    private static boolean isNumericType(String dataType) {
+    /**
+     * 是否可用 {@code long} 无损表达取值范围的整型列。只认整型 —— DECIMAL / FLOAT / DOUBLE
+     * 有小数部分，范围边界走 {@code rs.getLong} 会被截断，区间之间出现缝隙，缝隙里的行
+     * <b>静默漏读</b>（反连接会把它们误报成对端缺失）。{@code BIGINT UNSIGNED} 可超出
+     * long 正区间，同样拒绝（DATA_TYPE 不带 unsigned 信息，需看 COLUMN_TYPE）。
+     */
+    private static boolean isIntegerType(String dataType, String columnType) {
         if (dataType == null) return false;
-        String upper = dataType.toUpperCase();
-        return upper.contains("INT") || upper.contains("DECIMAL") || upper.contains("NUMERIC")
-            || upper.contains("FLOAT") || upper.contains("DOUBLE") || upper.contains("BIGINT")
-            || upper.contains("TINYINT") || upper.contains("SMALLINT") || upper.contains("MEDIUMINT");
+        String base = dataType.trim().toLowerCase(Locale.ROOT);
+        boolean integral = switch (base) {
+            case "tinyint", "smallint", "mediumint", "int", "integer", "bigint" -> true;
+            default -> false;
+        };
+        if (!integral) return false;
+        boolean unsigned = columnType != null
+                && columnType.toLowerCase(Locale.ROOT).contains("unsigned");
+        return !(unsigned && base.equals("bigint"));
     }
 
-    // ==================== 并行扫描分区（主键 → 数值列 → LIMIT/OFFSET 兜底） ====================
+    /** 范围切分键；{@code nullable} 为真时必须补一个 {@code IS NULL} 分片，否则 NULL 行漏读。 */
+    private record IntegerColumn(String name, boolean nullable) {}
+
+    // ==================== 并行扫描分区（主键整型 → 任意整型列） ====================
 
     /**
-     * 分区策略：主键范围分区优先；无主键时依次回退
-     * <ol>
-     *   <li><b>数值列范围分区</b>：information_schema 里找一个数值列（优先 NOT NULL，最接近隐式主键），
-     *       MIN/MAX 范围均分。该列有索引时每分区走索引范围扫描，总 I/O≈1 倍；无索引则退化为多倍全表扫。</li>
-     *   <li><b>LIMIT/OFFSET 均分</b>：无任何数值列的最后兜底，每分区 SELECT ... LIMIT step OFFSET i*step。
-     *       offset 跳过是 O(N) 的，大表偏浪费，但保证无主键表也能并行扫。</li>
-     * </ol>
+     * 分区策略：主键可做整型范围切分则用主键，否则找第一个整型列做范围切分；都没有则返回空，
+     * 由调用方退化为<b>单切片整表扫描</b>。
+     *
+     * <p><b>为什么不做 LIMIT/OFFSET 兜底。</b>无 {@code ORDER BY} 的
+     * {@code LIMIT n OFFSET m} 顺序不受保证（TiDB 的 Region 并行扫描 / 并发写入 / 执行计划变化），
+     * 页与页之间会漏行或重行且不报错 —— 反连接会把漏掉的行误报成「对端缺失」。
+     * 单切片整表扫描由数据库自身保证正确性，只损失客户端侧并行度。</p>
+     *
+     * <p><b>NULL 行必须单独兜。</b>{@code col >= a AND col <= b} 对 NULL 恒不成立，可空列的
+     * 范围分片天然覆盖不到 NULL 行；不补 {@code col IS NULL} 分片就会静默少行。</p>
      */
     @Override
     public List<ReadRequest> planParallelScan(ReadRequest request, int parallelism) {
-        List<ReadRequest> pkPartitions = DojaoConnector.super.planParallelScan(request, parallelism);
-        if (!pkPartitions.isEmpty()) return pkPartitions;
-        List<ReadRequest> colPartitions = planNumericColumnPartitions(request, parallelism);
-        if (!colPartitions.isEmpty()) return colPartitions;
-        return planLimitOffsetPartitions(request, parallelism);
-    }
-
-    /** 兜底 1：找数值列做 MIN/MAX 范围分区。 */
-    private List<ReadRequest> planNumericColumnPartitions(ReadRequest request, int parallelism) {
         if (parallelism <= 1 || request.limit() > 0 || request.offset() > 0) return List.of();
-        Optional<String> numericCol = findNumericColumn(request.schema(), request.table());
-        if (numericCol.isEmpty()) return List.of();
-        long[] range = getPartitionKeyRange(request.schema(), request.table(), numericCol.get());
+        List<ReadRequest> pkPartitions = DojaoConnector.super.planParallelScan(request, parallelism);
+        if (!pkPartitions.isEmpty()) return pkPartitions;   // 主键列恒 NOT NULL，无需空分片
+        Optional<IntegerColumn> col = findIntegerColumn(request.schema(), request.table());
+        if (col.isEmpty()) return List.of();
+        long[] range = getPartitionKeyRange(request.schema(), request.table(), col.get().name());
         if (range[0] >= range[1]) return List.of();
-        return DojaoConnector.splitRangePartitions(request, numericCol.get(),
+        List<ReadRequest> parts = DojaoConnector.splitRangePartitions(request, col.get().name(),
                 range[0], range[1], parallelism);
+        return col.get().nullable() ? withNullPartition(request, col.get().name(), parts) : parts;
     }
 
-    /** 找第一个数值列：优先 NOT NULL（最接近隐式主键），否则任意数值列。 */
-    private Optional<String> findNumericColumn(String schema, String table) {
+    /** 找第一个整型列：优先 NOT NULL（最接近隐式主键），否则任意整型列。 */
+    private Optional<IntegerColumn> findIntegerColumn(String schema, String table) {
         try (Connection conn = getConnection();
              PreparedStatement ps = conn.prepareStatement(
-                 "SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE"
+                 "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE"
                  + " FROM information_schema.COLUMNS"
                  + " WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?"
                  + " ORDER BY ORDINAL_POSITION")) {
             ps.setString(1, schema);
             ps.setString(2, table);
             try (ResultSet rs = ps.executeQuery()) {
-                String firstNumeric = null;
+                IntegerColumn firstNullable = null;
                 while (rs.next()) {
-                    if (!isNumericType(rs.getString("DATA_TYPE"))) continue;
-                    String col = rs.getString("COLUMN_NAME");
-                    if ("NO".equalsIgnoreCase(rs.getString("IS_NULLABLE"))) return Optional.of(col);
-                    if (firstNumeric == null) firstNumeric = col;
+                    if (!isIntegerType(rs.getString("DATA_TYPE"), rs.getString("COLUMN_TYPE"))) {
+                        continue;
+                    }
+                    String column = rs.getString("COLUMN_NAME");
+                    if ("NO".equalsIgnoreCase(rs.getString("IS_NULLABLE"))) {
+                        return Optional.of(new IntegerColumn(column, false));
+                    }
+                    if (firstNullable == null) {
+                        firstNullable = new IntegerColumn(column, true);
+                    }
                 }
-                return firstNumeric == null ? Optional.empty() : Optional.of(firstNumeric);
+                return Optional.ofNullable(firstNullable);
             }
         } catch (SQLException e) {
             return Optional.empty();
         }
     }
 
-    /** 兜底 2：LIMIT/OFFSET 均分（COUNT 必须带过滤条件，否则过滤后行数偏小导致漏数据）。 */
-    private List<ReadRequest> planLimitOffsetPartitions(ReadRequest request, int parallelism) {
-        if (parallelism <= 1 || request.limit() > 0 || request.offset() > 0) return List.of();
-        long total = countFilteredRows(request);
-        if (total <= 0) return List.of();
-        long step = total / parallelism + (total % parallelism == 0 ? 0 : 1);
-        List<ReadRequest> parts = new ArrayList<>();
-        for (int i = 0; i < parallelism; i++) {
-            long offset = (long) i * step;
-            if (offset >= total) break;
-            long limit = Math.min(step, total - offset);
-            parts.add(new ReadRequest(request.catalog(), request.schema(), request.table(),
-                    request.columns(), request.filterExpression(), offset, limit));
-        }
-        return parts;
-    }
-
-    /** 带过滤条件的行数统计（LIMIT/OFFSET 分区用）。 */
-    private long countFilteredRows(ReadRequest request) {
-        StringBuilder sql = new StringBuilder("SELECT COUNT(*) FROM ")
-                .append(request.schema()).append(".").append(request.table());
-        request.filterExpression().ifPresent(f -> sql.append(" WHERE ").append(f));
-        try (Connection conn = getConnection();
-             Statement stmt = conn.createStatement();
-             ResultSet rs = stmt.executeQuery(sql.toString())) {
-            if (rs.next()) return rs.getLong(1);
-        } catch (SQLException e) {
-            throw new RuntimeException("Failed to count rows: "
-                    + request.schema() + "." + request.table(), e);
-        }
-        return 0;
+    /** 追加 {@code col IS NULL} 分片（覆盖范围谓词够不着的 NULL 行，与范围分片不重叠）。 */
+    private static List<ReadRequest> withNullPartition(ReadRequest request, String column,
+                                                       List<ReadRequest> parts) {
+        String nullFilter = "`" + column.replace("`", "``") + "` IS NULL";
+        String merged = request.filterExpression()
+                .map(f -> "(" + f + ") AND (" + nullFilter + ")")
+                .orElse(nullFilter);
+        List<ReadRequest> out = new ArrayList<>(parts.size() + 1);
+        out.addAll(parts);
+        out.add(new ReadRequest(request.catalog(), request.schema(), request.table(),
+                request.columns(), Optional.of(merged), request.offset(), request.limit()));
+        return out;
     }
 
     // ==================== 数据写入（Arrow → JDBC）====================

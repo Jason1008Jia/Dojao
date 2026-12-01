@@ -401,7 +401,8 @@ public final class SqlTextUtil {
         String t = exprText.trim();
         int paren = t.indexOf('(');
         if (paren <= 0) return Optional.empty();
-        String func = t.substring(0, paren).trim().toUpperCase(Locale.ROOT);
+        String func = canonicalAggregateName(
+                t.substring(0, paren).trim().toUpperCase(Locale.ROOT));
         if (!AGG_FUNCS.contains(func)
                 && !AggregateFunctionRegistry.hasGlobal(func)
                 && !CollectAggregateRegistry.hasGlobal(func)) return Optional.empty();
@@ -427,6 +428,19 @@ public final class SqlTextUtil {
             "COLLECT_LIST", "COLLECT_SET", "ARRAY_AGG",
             "COLLECT_MAP", "MAP_AGG", "COLLECT_ORDERED_LIST",
             "ARG_MAX", "ARG_MIN", "ANY", "ANY_VALUE");
+
+    /**
+     * 聚合函数别名 → 规范名：{@code max_by ≡ arg_max}、{@code min_by ≡ arg_min}（Hive / Presto 写法）。
+     * 在 {@link #parseAggregate} 解析入口归一化，下游（规格构建 / 分布式 DTO / 溢写 / Worker 重建）
+     * 只见规范名 —— 别名与原名共用同一份实现，EXPLAIN 也显示规范名。
+     */
+    private static String canonicalAggregateName(String upperName) {
+        return switch (upperName) {
+            case "MAX_BY" -> "ARG_MAX";
+            case "MIN_BY" -> "ARG_MIN";
+            default -> upperName;
+        };
+    }
 
     /**
      * 扫描表达式文本里出现的<b>所有</b>聚合调用（含「整串就是一个聚合调用」），返回原文片段。

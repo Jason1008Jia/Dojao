@@ -45,6 +45,8 @@ var acMirrorEl = null;        // 测量光标像素用的隐藏镜像
 var acMirrorKey = '';         // 镜像已拷贝的排版度量指纹
 
 var acMeta = null;            // { catalogs, schemas{cat:[s]}, tables{cat|s:[t]}, columns{cat|s|t:[col]}, functions:[{name,source,kind,backend,detail}] }
+/** 元数据里的表扁平索引（加载一次算好，补全时不再每次 split/join 几千个 key）。 */
+var acTableIndex = null;
 var acMetaLoading = false;
 var acMetaFailed = false;
 
@@ -306,18 +308,28 @@ function acBuildItems(ctx) {
     var out = [];
     var p = (ctx.word || '').toLowerCase();
 
+    // ★前缀过滤放在 add 之前：目录很大（几千张表 × 几十列）时，先建对象再 filter 等于
+    //   每次停顿都白白分配几千个临时对象 —— 长 SQL 下这是补全弹窗的隐性卡顿源。
+    function matches(text) {
+        if (!p) return true;
+        var t = text.toLowerCase();
+        if (t.indexOf(p) === 0) return true;
+        var last = t.lastIndexOf('.');
+        return last >= 0 && t.slice(last + 1).indexOf(p) === 0;
+    }
     function add(text, kind, meta, insert, back) {
+        if (!matches(text)) return;
         out.push({ text: text, kind: kind, meta: meta || '', insert: insert || text, back: back || 0 });
     }
     // bare=true 时插入/显示裸表名（已带 catalog/schema 前缀的场景），否则插入全限定名
     function addTables(onlyCat, onlySchema, bare) {
-        if (!acMeta) return;
-        Object.keys(acMeta.columns).forEach(function (k) {
-            var parts = k.split(AC_SEP);
-            if (onlyCat != null && !(parts[0] === onlyCat && parts[1] === onlySchema)) return;
-            var full = parts.join('.');
-            add(bare ? parts[2] : full, 'table', parts[0] + '.' + parts[1], bare ? parts[2] : full);
-        });
+        if (!acTableIndex && acMeta) acTableIndex = acBuildTableIndex(acMeta);
+        if (!acTableIndex) return;
+        for (var i = 0; i < acTableIndex.length; i++) {
+            var t = acTableIndex[i];
+            if (onlyCat != null && !(t.cat === onlyCat && t.schema === onlySchema)) continue;
+            add(bare ? t.name : t.full, 'table', t.cat + '.' + t.schema, bare ? t.name : t.full);
+        }
     }
 
     if (ctx.kind === 'column' && ctx.columnsKey && acMeta) {
@@ -346,18 +358,9 @@ function acBuildItems(ctx) {
         }
     }
 
-    // 前缀过滤（表名允许用末段也就是表名本身做前缀；函数用签名前缀，签名以函数名开头）
-    var filtered = out.filter(function (it) {
-        if (!p) return true;
-        var t = it.text.toLowerCase();
-        if (t.indexOf(p) === 0) return true;
-        var last = t.lastIndexOf('.');
-        return last >= 0 && t.slice(last + 1).indexOf(p) === 0;
-    });
-
-    // 去重（同名同类只留一个）
+    // 去重（同名同类只留一个）——前缀过滤已在 add() 内完成
     var seen = {}, uniq = [];
-    filtered.forEach(function (it) {
+    out.forEach(function (it) {
         var k = it.kind + '\u0000' + it.text.toLowerCase();
         if (seen[k]) return;
         seen[k] = 1;
@@ -559,9 +562,17 @@ function acEnsureMirror(input) {
 /**
  * 光标像素位置（视口坐标）。
  *
+ * <p><b>优先从高亮垫层取</b>：垫层与 textarea 字体/折行完全一致，且已经是一棵现成的 DOM，
+ * 用 {@link Range#getBoundingClientRect} 定位光标所在行即可 —— 不再把「光标前的整段 SQL」
+ * 拷进镜像 div 再整段排版（几百行时那次 layout 是补全弹窗卡顿的主要来源）。
+ * 垫层文本与输入框不一致（刚输入、尚未重画）时才退回镜像 div 兜底。</p>
+ *
  * @returns {{left:number, top:number, bottom:number}} bottom 是光标行下沿，用来把弹窗贴在其下方
  */
 function acCaretPixel(input, pos) {
+    var fast = acCaretPixelFromOverlay(input, pos);
+    if (fast) return fast;
+
     var mirror = acEnsureMirror(input);
     mirror.textContent = input.value.slice(0, pos);
     var marker = document.createElement('span');
@@ -576,6 +587,49 @@ function acCaretPixel(input, pos) {
     return { left: left, top: top, bottom: top + lh };
 }
 
+/** 用高亮垫层里光标所在位置的 Range 直接取像素；垫层不可用 / 文本不一致时返回 null。 */
+function acCaretPixelFromOverlay(input, pos) {
+    if (typeof sqlHl === 'undefined' || !sqlHl || sqlHl.text !== input.value) return null;
+    var code = document.getElementById('sql-highlight-code');
+    var starts = sqlHl.lineStarts;
+    if (!code || !starts || !starts.length || pos < 0 || pos > sqlHl.text.length) return null;
+
+    // 二分找光标所在行（行起点数组严格递增）
+    var lo = 0, hi = starts.length - 1;
+    while (lo < hi) {
+        var mid = (lo + hi + 1) >> 1;
+        if (starts[mid] <= pos) lo = mid; else hi = mid - 1;
+    }
+    var lineNode = sqlHl.nodes[lo];
+    if (!lineNode || !lineNode.parentNode) return null;
+    var remain = pos - starts[lo];
+    if (remain < 0) remain = 0;
+
+    var node = null, offset = 0;
+    var walker = document.createTreeWalker(lineNode, NodeFilter.SHOW_TEXT, null, false);
+    var textNode;
+    while ((textNode = walker.nextNode())) {
+        var len = textNode.nodeValue.length;
+        if (remain <= len) {
+            node = textNode;
+            offset = remain;
+            break;
+        }
+        remain -= len;
+    }
+    if (!node) return null;   // 光标落在行尾换行之后：交给镜像兜底
+
+    var range = document.createRange();
+    range.setStart(node, offset);
+    range.setEnd(node, offset);
+    var r = range.getBoundingClientRect();
+    // 部分浏览器对折叠 Range 在空行 / 行首返回全 0 矩形 —— 交给镜像兜底
+    if (!r || (r.left === 0 && r.top === 0 && r.width === 0 && r.height === 0)) return null;
+    var lh = parseFloat(window.getComputedStyle(input).lineHeight);
+    if (!isFinite(lh) || lh <= 0) lh = 21;
+    return { left: r.left, top: r.top, bottom: r.top + (r.height > 0 ? r.height : lh) };
+}
+
 // ---------------- 元数据预取 ----------------
 
 function acEnsureMetadata() {
@@ -583,6 +637,7 @@ function acEnsureMetadata() {
     acMetaLoading = true;
     acFetchAll().then(function (meta) {
         acMeta = meta;
+        acTableIndex = acBuildTableIndex(meta);
         acMetaLoading = false;
         // 弹窗在等元数据 → 就绪后原地补弹一次
         if (acPending) {
@@ -593,6 +648,21 @@ function acEnsureMetadata() {
         acMetaLoading = false;
         acMetaFailed = true;
     });
+}
+
+/** 元数据 → 扁平表索引：{cat, schema, name, full}。只在加载/失效时算一次。 */
+function acBuildTableIndex(meta) {
+    var out = [];
+    if (!meta || !meta.columns) return out;
+    Object.keys(meta.columns).forEach(function (k) {
+        var parts = k.split(AC_SEP);
+        if (parts.length < 3) return;
+        out.push({
+            cat: parts[0], schema: parts[1], name: parts[2],
+            full: parts[0] + '.' + parts[1] + '.' + parts[2]
+        });
+    });
+    return out;
 }
 
 /**
@@ -643,6 +713,7 @@ function acFetchAll() {
 /** 目录树刷新后清空缓存，下次触发重新预取（供 catalog.js 的刷新按钮调用，可选）。 */
 function invalidateSqlMetadata() {
     acMeta = null;
+    acTableIndex = null;
     acMetaFailed = false;
     acMetaLoading = false;
 }

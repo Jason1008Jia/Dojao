@@ -1464,6 +1464,7 @@ public final class FragmentExecutor {
     /** 格式化完整 cause 链堆栈（含根因），替代 String.valueOf 只留顶层信息。 */
     private static String fullStack(Throwable t) {
         StringBuilder sb = new StringBuilder();
+        if (hasOom(t)) sb.append(oomSnapshot()).append('\n');
         Throwable cur = t;
         while (cur != null) {
             sb.append(cur).append('\n');
@@ -1474,6 +1475,34 @@ public final class FragmentExecutor {
             if (cur != null) sb.append("Caused by: ");
         }
         return sb.toString();
+    }
+
+    /** 失败链里是否含 {@link OutOfMemoryError}（可能被算子包装成 RuntimeException）。 */
+    private static boolean hasOom(Throwable t) {
+        for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+            if (cur instanceof OutOfMemoryError) return true;
+            if (cur.getCause() == cur) break;   // 防御自引用 cause
+        }
+        return false;
+    }
+
+    /**
+     * OOM 现场快照：Worker 堆用量 / 上限 / 活跃线程数。
+     *
+     * <p>Worker 侧 OOM 的原始堆栈常常只到 {@code Thread.run}，Master 拿到的又只是包装后的
+     * 「scan task failed: Java heap space」。把「堆已用 / 上限 + 活跃线程数」打进失败消息，
+     * 下一次从 Master 日志就能判断是<b>单页过宽</b>还是<b>分片并发过多</b>，不必再等 Worker 日志。
+     * 单位口径与 {@code SizeFormat} 一致（&lt;1GB 用 MB、≥1GB 用 GB，2 位小数）。</p>
+     */
+    static String oomSnapshot() {
+        Runtime rt = Runtime.getRuntime();
+        long max = rt.maxMemory();
+        long used = rt.totalMemory() - rt.freeMemory();
+        return "[Worker OOM] 堆已用 " + com.dojao.common.memory.SizeFormat.bytes(used)
+                + " / 上限 " + com.dojao.common.memory.SizeFormat.bytes(max)
+                + "，活跃线程 " + Thread.activeCount()
+                + "。若栈在 ORC/Parquet/Text 读取或 Hive 写入：先看单页是否过宽"
+                + "（hive.batch.max.bytes / hive.batch.size），再看分片并发是否超出堆承受能力。";
     }
 
 }

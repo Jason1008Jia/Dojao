@@ -137,6 +137,14 @@ public class HiveConnector implements DojaoConnector, OverwriteEnable {
     private static final String SPLIT_FILE_MIN_KEY = "hive.split.file.min.bytes";
 
     /**
+     * 单页（Arrow batch）字节软上界（catalog 属性 {@code catalog.hive.batch.max.bytes}，
+     * 归一化后即此名）。ORC / Parquet / TEXT 三种读取器共用：行数（{@code hive.batch.size}）
+     * 与字节双上界，先到先收批。宽行 / 嵌套数组表靠它把「一页 10000 行」压到「几百行一页」，
+     * 避免 Worker 并发分片一起把堆打穿。默认 {@link ORCFileArrowConverter#DEFAULT_MAX_BATCH_BYTES}。
+     */
+    private static final String BATCH_MAX_BYTES_KEY = "hive.batch.max.bytes";
+
+    /**
      * 写入物理格式的键（catalog 规范名 {@code catalog.hive.default.format}，归一化后即此名）。
      * 合法取值 {@code orc} / {@code parquet} / {@code text}（{@code textfile} 同义），默认 {@code orc}；
      * 只影响 CTAS 新建表，写已有表时按目标表自身格式。
@@ -208,6 +216,8 @@ public class HiveConnector implements DojaoConnector, OverwriteEnable {
 
     private final BufferAllocator allocator;
     private final int batchSize;
+    /** 单页 Arrow 字节软上界（catalog 属性 {@code hive.batch.max.bytes}）。 */
+    private final long batchMaxBytes;
     private final int partitionLimit;
 
     /**
@@ -326,6 +336,8 @@ public class HiveConnector implements DojaoConnector, OverwriteEnable {
                 Boolean.parseBoolean(props.getOrDefault("hive.acid.read", "false")), version, hadoopUser);
         this.allocator = NodeMemory.shared().newChildAllocator("connector/hive", 0);
         this.batchSize = intProp(props, "hive.batch.size", CommonConfig.DEFAULT_BATCH_SIZE);
+        long batchMax = parseSizeBytes(props.get(BATCH_MAX_BYTES_KEY));
+        this.batchMaxBytes = batchMax > 0L ? batchMax : ORCFileArrowConverter.DEFAULT_MAX_BATCH_BYTES;
         this.partitionLimit = intProp(props, "hive.partition.limit", 10000);
         this.compactTargetBytes = resolveCompactTarget(props);
         long splitMin = parseSizeBytes(props.get(SPLIT_FILE_MIN_KEY));
@@ -838,7 +850,7 @@ public class HiveConnector implements DojaoConnector, OverwriteEnable {
         }
 
         // 便宜的先判：不切分就直接返回，连 HMS 都不必探。
-        // 带 limit/offset 的请求是数据源分页语义（MySQL 的 LIMIT-OFFSET 兜底分片靠它），本连接器不切分。
+        // 带 limit/offset 的请求是数据源分页语义（引擎的 LIMIT 下推靠它），本连接器不切分。
         if (fetchLimit <= 0L && (parallelism <= 1 || request.limit() > 0 || request.offset() > 0)) {
             return List.of();
         }
@@ -1696,13 +1708,26 @@ public class HiveConnector implements DojaoConnector, OverwriteEnable {
                 moveFilesInDir(fs, stagingPath, location);
             } else {
                 FileStatus[] sub = fs.listStatus(stagingPath);
+                List<Path[]> moves = new ArrayList<>();
+                // 第一遍：先把本次要覆盖的分区全部就绪 / 登记好 —— 任何权限 / 元数据问题在动数据
+                // 之前暴露，避免「前几个分区已替换、后面一个失败 → 半覆盖」。
                 for (FileStatus s : sub) {
                     if (!s.isDirectory()) continue;
                     Path dest = new Path(location, s.getPath().getName());
-                    fs.delete(dest, true);
+                    // ★顺序与「先删后建」的旧写法不同，两处都是线上 batch=0 权限事故的直接原因：
+                    //   1) 先 mkdirs（幂等）再 upsertPartition —— 新分区在登记前目录已就绪；
+                    //   2) 已登记且 location 一致 → upsertPartition <b>完全不动 HMS</b>：覆盖已有分区
+                    //      数据本就地替换，而 add_partition 会以写入身份对分区目录做 WRITE 校验
+                    //      （旧目录属主 jiaxin、写入身份 hadoop 时必挂 AccessControlException）；
+                    //   3) 只删数据文件、不删目录 —— 保留原属主/权限，且登记失败时旧数据尚未被删。
                     writePermissions.mkdirs(fs, dest);
-                    moveFilesInDir(fs, s.getPath(), dest);
                     upsertPartition(meta, dest);
+                    moves.add(new Path[] {s.getPath(), dest});
+                }
+                // 第二遍：分区全部登记成功后，再删旧数据 + 搬新数据。
+                for (Path[] m : moves) {
+                    deleteDataFiles(fs, m[1]);
+                    moveFilesInDir(fs, m[0], m[1]);
                 }
             }
             fs.delete(stagingPath, true);
@@ -1753,13 +1778,73 @@ public class HiveConnector implements DojaoConnector, OverwriteEnable {
         }
         if (values.size() != meta.partitionColumns().size()) return;
 
+        // ★已登记且位置一致 → 完全不动 HMS（与 HiveWriteSession.registerPartition 同口径）：
+        //   INSERT OVERWRITE 已存在分区时数据就地替换，元数据本不需要改；而 add_partition 会以
+        //   写入身份对分区目录做 WRITE 校验，旧目录属主是别的用户时就会 AccessControlException，
+        //   把一次完全正常的覆盖写整体打挂（线上：batch=0 属主 jiaxin:hadoop 775、写入身份 hadoop）。
+        String existing = metastore.partitionLocation(meta.database(), meta.table(), values);
+        if (existing != null && HiveWriteSession.sameLocation(existing, partitionDir.toString())) {
+            System.err.printf("[Hive] 分区已登记且位置一致，跳过重复登记：%s.%s %s → %s%n",
+                    meta.database(), meta.table(), values, partitionDir);
+            return;
+        }
+
         Partition p = new Partition();
         p.setDbName(meta.database());
         p.setTableName(meta.table());
         p.setValues(values);
         p.setSd(partitionSd(meta, partitionDir.toString()));
         p.setParameters(new HashMap<>());
-        metastore.upsertPartition(p);
+        try {
+            metastore.upsertPartition(p);
+        } catch (RuntimeException e) {
+            if (!HiveWriteSession.permissionDenied(e)) throw e;
+            // 并发场景：另一路已把同一分区登记好（我们首次查询却没查到）→ 也算成功。
+            String after = metastore.partitionLocation(meta.database(), meta.table(), values);
+            if (after != null && HiveWriteSession.sameLocation(after, partitionDir.toString())) {
+                System.err.printf("[Hive] 分区已被并发登记，按成功处理：%s.%s %s%n",
+                        meta.database(), meta.table(), values);
+                return;
+            }
+            throw registrationFailure(meta, values, partitionDir, e);
+        }
+    }
+
+    /**
+     * HMS {@code add_partition} 的 storage 写校验失败 → 带上「目录属主/权限 + 写入身份 + 处置方式」，
+     * 而不是只把 HDFS 栈甩给用户（线上排查需要同时看这两个身份才知道该改哪个）。
+     */
+    private RuntimeException registrationFailure(HiveTableMeta meta, List<String> values,
+                                                Path partitionDir, RuntimeException cause) {
+        String stat = "";
+        try {
+            FileStatus st = fsOf(partitionDir.toString()).getFileStatus(partitionDir);
+            stat = "，分区目录属主=" + st.getOwner() + ":" + st.getGroup()
+                    + " 权限=" + st.getPermission();
+        } catch (Exception ignored) {
+            // 取不到 stat 不影响主错误
+        }
+        // HDFS 的 AccessControlException 文案里有 `user=xxx` —— 那就是 HMS 执行 storage 校验的身份
+        // （通常是 metastore 服务用户，不一定是本 catalog 的写入身份），直接告诉用户该对齐到谁。
+        String checker = null;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("user=([^,\\s]+)").matcher(String.valueOf(cause.getMessage()));
+        if (m.find()) checker = m.group(1);
+        String writeUser = hadoopUser != null ? hadoopUser : "进程默认用户";
+        return new RuntimeException("登记 Hive 分区失败（HDFS 写权限不足）："
+                + meta.database() + "." + meta.table() + " " + values
+                + "，分区目录 " + partitionDir + stat
+                + "。本次写入身份=" + writeUser
+                + "（catalog.hive.hadoop.user.name" + (hadoopUser != null ? " 已生效" : " 未配置") + "）"
+                + (checker != null ? "，HMS 校验身份=" + checker : "") + "。"
+                + "HMS 的 add_partition 会按校验身份对分区目录做 WRITE 检查。处理方式："
+                + "① 把 hadoop.user.name 配成该目录属主"
+                + (checker != null ? "或 HMS 校验身份 " + checker : "")
+                + "（身份一致后新建的分区目录属主即可通过校验）；"
+                + "② 或把 catalog.hive.write.group 配成校验身份所在组（并对齐目录组写权限），"
+                + "必要时 catalog.hive.write.dir.permission=777 让新建分区目录对校验身份可写；"
+                + "③ 若该分区早已登记（只是目录属主是历史用户），重跑即可 —— 已登记且位置一致时不再触发 add_partition",
+                cause);
     }
 
     private static StorageDescriptor partitionSd(HiveTableMeta meta, String location) {
@@ -2692,7 +2777,7 @@ public class HiveConnector implements DojaoConnector, OverwriteEnable {
         Object converter = switch (meta.format()) {
             // ORC / Parquet 把投影推给读取器：只读这几列的字节，不是读完再裁
             case ORC -> new ORCFileArrowConverter(allocator, path, fs, batchSize,
-                    unit.start(), unit.length(), projection, nestedNativeFor(meta));
+                    unit.start(), unit.length(), projection, nestedNativeFor(meta), batchMaxBytes);
             // Parquet 的 footer 读取只收 (Path, Configuration)，内部 path.getFileSystem(conf) 走全局
             // UGI —— 必须用 catalog 身份包 doAs，否则文件访问记到别的用户头上。
             case PARQUET -> openParquet(path, fs, unit, meta, projection);
@@ -2700,7 +2785,8 @@ public class HiveConnector implements DojaoConnector, OverwriteEnable {
             // 无列式索引可跳读，整行读入后由上层按名取列（投影照常生效）。
             case TEXT -> new TextFileArrowConverter(allocator, path, fs,
                     new org.apache.arrow.vector.types.pojo.Schema(meta.dataFields(nestedNativeFor(meta))),
-                    meta.textDelimiter(), meta.textEscape(), meta.textNullString(), batchSize);
+                    meta.textDelimiter(), meta.textEscape(), meta.textNullString(), batchSize,
+                    batchMaxBytes);
         };
         logSlow("打开数据文件（读 footer / schema）", System.nanoTime() - t0, unit.describe());
         return converter;
@@ -2711,12 +2797,13 @@ public class HiveConnector implements DojaoConnector, OverwriteEnable {
                                List<String> projection) throws IOException {
         if (hadoopUgi == null) {
             return new ParquetFileArrowConverter(allocator, path, fs, batchSize,
-                    unit.start(), unit.length(), projection, nestedNativeFor(meta));
+                    unit.start(), unit.length(), projection, nestedNativeFor(meta), batchMaxBytes);
         }
         try {
             return hadoopUgi.doAs((PrivilegedExceptionAction<ParquetFileArrowConverter>)
                     () -> new ParquetFileArrowConverter(allocator, path, fs, batchSize,
-                            unit.start(), unit.length(), projection, nestedNativeFor(meta)));
+                            unit.start(), unit.length(), projection, nestedNativeFor(meta),
+                            batchMaxBytes));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new InterruptedIOException("打开 Parquet 文件被中断: " + path);

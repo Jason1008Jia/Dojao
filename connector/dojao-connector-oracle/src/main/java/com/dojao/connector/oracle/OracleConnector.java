@@ -19,6 +19,7 @@ import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.util.Text;
 
+import java.math.BigDecimal;
 import java.sql.*;
 import java.time.LocalTime;
 import java.util.*;
@@ -834,9 +835,9 @@ public class OracleConnector implements DojaoConnector, OverwriteEnable {
     // ==================== 分区探针（平行 TableScan 用） ====================
 
     /**
-     * 单列数值主键列名（范围分区用）。仅接受 {@code NUMBER} 且 scale = 0 的单列主键 ——
-     * 带小数的主键用整数区间切分会出现「两个区间之间的值落空」的静默丢行。
-     * 联合主键 / 非数值 / 无主键 → empty。
+     * 单列数值主键列名（范围分区用）。仅接受 {@code NUMBER} 且 scale <b>显式</b>为 0 的单列主键 ——
+     * 带小数的值用整数区间切分会出现「两个区间之间的值落空」的静默丢行；裸 {@code NUMBER}
+     * （data_scale 为 NULL）可以存小数，同样拒绝。联合主键 / 非数值 / 无主键 → empty。
      */
     @Override
     public Optional<String> getPartitionKey(String schema, String table) {
@@ -864,8 +865,9 @@ public class OracleConnector implements DojaoConnector, OverwriteEnable {
                     count++;
                     if (count == 1) {
                         long scale = rs.getLong(3);
-                        if (rs.wasNull()) scale = 0;
-                        rangeable = isRangeableKey(rs.getString(2), scale);
+                        if (!rs.wasNull()) {   // NULL = 裸 NUMBER，可存小数 → 不可切分
+                            rangeable = isRangeableKey(rs.getString(2), scale);
+                        }
                         if (rangeable) pkCol = rs.getString(1);
                     }
                 }
@@ -876,7 +878,7 @@ public class OracleConnector implements DojaoConnector, OverwriteEnable {
         }
     }
 
-    /** 只有 NUMBER(scale = 0) 才适合整数区间切分。 */
+    /** 只有 NUMBER(scale 显式为 0) 才适合整数区间切分。 */
     private static boolean isRangeableKey(String typeName, long scale) {
         if (typeName == null) return false;
         String t = typeName.trim().toUpperCase(Locale.ROOT);
@@ -899,7 +901,11 @@ public class OracleConnector implements DojaoConnector, OverwriteEnable {
         return 0;
     }
 
-    /** 主键列 MIN/MAX（范围分区用）。 */
+    /**
+     * 主键列 MIN/MAX（范围分区用）。边界按 {@link BigDecimal} 精确读取再转 long：
+     * 含小数或超出 long 表示范围时返回 {@code {0, 0}}（放弃切分，单切片整表扫）——
+     * 直接 {@code rs.getLong} 会静默截断小数/溢出，切出的区间之间出现缝隙、缝隙里的行漏读。
+     */
     @Override
     public long[] getPartitionKeyRange(String schema, String table, String pkColumn) {
         String owner = resolveSchema(schema);
@@ -910,7 +916,14 @@ public class OracleConnector implements DojaoConnector, OverwriteEnable {
              ResultSet rs = stmt.executeQuery(
                      "SELECT MIN(" + key + "), MAX(" + key + ") FROM " + q(owner, resolved))) {
             if (rs.next()) {
-                return new long[]{rs.getLong(1), rs.getLong(2)};
+                BigDecimal min = rs.getBigDecimal(1);
+                BigDecimal max = rs.getBigDecimal(2);
+                if (min == null || max == null) return new long[]{0, 0};
+                try {
+                    return new long[]{min.longValueExact(), max.longValueExact()};
+                } catch (ArithmeticException e) {
+                    return new long[]{0, 0};   // 含小数 / 超出 long → 不切分
+                }
             }
         } catch (SQLException e) {
             throw new RuntimeException(
@@ -919,16 +932,22 @@ public class OracleConnector implements DojaoConnector, OverwriteEnable {
         return new long[]{0, 0};
     }
 
-    // ==================== 并行扫描分区（主键 → 数值列 → OFFSET/FETCH 兜底） ====================
+    // ==================== 并行扫描分区（主键整型 → 任意整型列） ====================
+
+    /** 范围切分键；{@code nullable} 为真时必须补一个 {@code IS NULL} 分片，否则 NULL 行漏读。 */
+    private record IntegerColumn(String name, boolean nullable) {}
 
     /**
      * 分区策略：
      * <ol>
-     *   <li><b>单列整数主键范围</b>：{@code "k" >= a AND "k" <= b} 均分；</li>
-     *   <li><b>整数 NUMBER 列范围</b>：无主键时找一个 scale = 0 的 NUMBER 列按 MIN/MAX 均分；</li>
-     *   <li><b>OFFSET/FETCH 均分</b>：最后兜底，每分区
-     *       {@code OFFSET i*step ROWS FETCH NEXT step ROWS ONLY}（Oracle 12c+）。</li>
+     *   <li><b>单列整数主键范围</b>：{@code "k" >= a AND "k" <= b} 均分（主键恒 NOT NULL）；</li>
+     *   <li><b>整数 NUMBER 列范围</b>：无主键时找第一个 scale 显式为 0 的 NUMBER 列按 MIN/MAX
+     *       均分；可空列追加 {@code "c" IS NULL} 分片兜住范围谓词够不着的 NULL 行；</li>
+     *   <li>都不可用 → 返回空 = 单切片整表扫描。</li>
      * </ol>
+     *
+     * <p><b>为什么不做 OFFSET/FETCH 兜底。</b>无 {@code ORDER BY} 的偏移分页顺序不受保证，
+     * 页与页之间会漏行或重行且不报错 —— 反连接会把漏掉的行误报成「对端缺失」。</p>
      */
     @Override
     public List<ReadRequest> planParallelScan(ReadRequest request, int parallelism) {
@@ -940,13 +959,13 @@ public class OracleConnector implements DojaoConnector, OverwriteEnable {
             List<ReadRequest> parts = splitRange(request, pk.get(), range[0], range[1], parallelism);
             if (!parts.isEmpty()) return parts;
         }
-        Optional<String> numericCol = findNumericColumn(request.schema(), request.table());
-        if (numericCol.isPresent()) {
-            long[] range = getPartitionKeyRange(request.schema(), request.table(), numericCol.get());
-            List<ReadRequest> parts = splitRange(request, numericCol.get(), range[0], range[1], parallelism);
-            if (!parts.isEmpty()) return parts;
-        }
-        return planOffsetPartitions(request, parallelism);
+        Optional<IntegerColumn> col = findIntegerColumn(request.schema(), request.table());
+        if (col.isEmpty()) return List.of();
+        long[] range = getPartitionKeyRange(request.schema(), request.table(), col.get().name());
+        List<ReadRequest> parts = splitRange(request, col.get().name(),
+                range[0], range[1], parallelism);
+        if (parts.isEmpty()) return List.of();
+        return col.get().nullable() ? withNullPartition(request, col.get().name(), parts) : parts;
     }
 
     /** 按 [min,max] 均分，每段 {@code key >= a AND key <= b}（键按 Oracle 方言加双引号）。 */
@@ -954,7 +973,7 @@ public class OracleConnector implements DojaoConnector, OverwriteEnable {
                                          long min, long max, int parallelism) {
         if (min >= max) return List.of();
         long span = max - min + 1;
-        if (span <= 0) return List.of();   // long 溢出 → 放弃范围分区，走 OFFSET 兜底
+        if (span <= 0) return List.of();   // long 溢出 → 无法保证覆盖，放弃切分
         long step = span / parallelism + (span % parallelism == 0 ? 0 : 1);
         if (step <= 0) step = 1;
         String k = quote(key);
@@ -974,58 +993,40 @@ public class OracleConnector implements DojaoConnector, OverwriteEnable {
     }
 
     /** 找第一个整数 NUMBER 列：优先 NOT NULL（最接近隐式主键），否则任意整数列。 */
-    private Optional<String> findNumericColumn(String schema, String table) {
+    private Optional<IntegerColumn> findIntegerColumn(String schema, String table) {
         String owner = resolveSchema(schema);
         Optional<String> resolved = lookupTable(owner, table);
         if (resolved.isEmpty()) return Optional.empty();
         try (Connection conn = getConnection();
              PreparedStatement ps = conn.prepareStatement(
-                     "SELECT column_name FROM all_tab_columns"
+                     "SELECT column_name, nullable FROM all_tab_columns"
                      + " WHERE owner = ? AND table_name = ? AND data_type = 'NUMBER'"
-                     + "   AND (data_scale IS NULL OR data_scale = 0)"
+                     + "   AND data_scale = 0"
                      + " ORDER BY CASE WHEN nullable = 'N' THEN 0 ELSE 1 END, column_id")) {
             ps.setString(1, owner);
             ps.setString(2, resolved.get());
             try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? Optional.of(rs.getString(1)) : Optional.empty();
+                if (!rs.next()) return Optional.empty();
+                return Optional.of(new IntegerColumn(rs.getString(1),
+                        !"N".equalsIgnoreCase(rs.getString(2))));
             }
         } catch (SQLException e) {
             return Optional.empty();
         }
     }
 
-    /** OFFSET/FETCH 均分（COUNT 必须带过滤条件，否则过滤后行数偏小导致漏数据）。 */
-    private List<ReadRequest> planOffsetPartitions(ReadRequest request, int parallelism) {
-        long total = countFilteredRows(request);
-        if (total <= 0) return List.of();
-        long step = total / parallelism + (total % parallelism == 0 ? 0 : 1);
-        List<ReadRequest> parts = new ArrayList<>();
-        for (int i = 0; i < parallelism; i++) {
-            long offset = (long) i * step;
-            if (offset >= total) break;
-            long limit = Math.min(step, total - offset);
-            parts.add(new ReadRequest(request.catalog(), request.schema(), request.table(),
-                    request.columns(), request.filterExpression(), offset, limit));
-        }
-        return parts;
-    }
-
-    /** 带过滤条件的行数统计（OFFSET 分区用）。 */
-    private long countFilteredRows(ReadRequest request) {
-        String owner = resolveSchema(request.schema());
-        String resolved = lookupTable(owner, request.table())
-                .orElse(SqlIdentifiers.unquote(request.table()));
-        StringBuilder sql = new StringBuilder("SELECT COUNT(*) FROM ")
-                .append(q(owner, resolved));
-        request.filterExpression().ifPresent(f -> sql.append(" WHERE ").append(f));
-        try (Connection conn = getConnection();
-             Statement stmt = conn.createStatement();
-             ResultSet rs = stmt.executeQuery(sql.toString())) {
-            if (rs.next()) return rs.getLong(1);
-        } catch (SQLException e) {
-            return 0;
-        }
-        return 0;
+    /** 追加 {@code "c" IS NULL} 分片（覆盖范围谓词够不着的 NULL 行，与范围分片不重叠）。 */
+    private List<ReadRequest> withNullPartition(ReadRequest request, String column,
+                                                List<ReadRequest> parts) {
+        String nullFilter = quote(column) + " IS NULL";
+        String merged = request.filterExpression()
+                .map(f -> "(" + f + ") AND (" + nullFilter + ")")
+                .orElse(nullFilter);
+        List<ReadRequest> out = new ArrayList<>(parts.size() + 1);
+        out.addAll(parts);
+        out.add(new ReadRequest(request.catalog(), request.schema(), request.table(),
+                request.columns(), Optional.of(merged), request.offset(), request.limit()));
+        return out;
     }
 
     // ==================== 数据写入（Arrow → JDBC） ====================

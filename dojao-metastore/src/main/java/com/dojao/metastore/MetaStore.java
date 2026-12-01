@@ -288,7 +288,7 @@ public class MetaStore implements DojaoMetaService {
      * 是否已注册该 catalog。
      */
     public boolean hasCatalog(String catalogName) {
-        return connectors.containsKey(catalogName);
+        return findConnector(catalogName) != null;
     }
 
     /**
@@ -308,25 +308,61 @@ public class MetaStore implements DojaoMetaService {
      * 「unknown catalog」而不知道真正的原因。</p>
      */
     public Optional<DojaoConnector> getConnector(String catalogName) {
-        DojaoConnector cached = connectors.get(catalogName);
+        DojaoConnector cached = findConnector(catalogName);
         if (cached != null) return Optional.of(cached);
-        // 存储里压根没注册过 → 直接空（别为了一个拼错的名字去连一次数据源）
-        if (storage.getConnectorType(catalogName).isEmpty()) return Optional.empty();
+        // 存储里压根没注册过 → 直接空（别为了一个拼错的名字去连一次数据源）；
+        // 大小写不敏感定位规范名，拼错大小写也能现场装载。
+        String canonical = canonicalCatalogName(catalogName);
+        if (canonical == null || storage.getConnectorType(canonical).isEmpty()) {
+            return Optional.empty();
+        }
 
         synchronized (lazyLoadLock) {
-            cached = connectors.get(catalogName);      // 双检：可能已被其他线程装载
+            cached = findConnector(canonical);      // 双检：可能已被其他线程装载
             if (cached != null) return Optional.of(cached);
             DojaoConnector created;
             try {
-                created = createFromStorage(catalogName);
+                created = createFromStorage(canonical);
             } catch (RuntimeException e) {
-                log.error("Catalog '{}' 现场装载失败: {}", catalogName, e.getMessage());
+                log.error("Catalog '{}' 现场装载失败: {}", canonical, e.getMessage());
                 return Optional.empty();
             }
             if (created == null) return Optional.empty();
-            connectors.put(catalogName, created);
+            connectors.put(canonical, created);
             return Optional.of(created);
         }
+    }
+
+    /** 按名查找已装配的连接器：精确优先，未命中时按大小写不敏感找唯一匹配（无/多个 → null，不猜）。 */
+    private DojaoConnector findConnector(String catalogName) {
+        if (catalogName == null) return null;
+        DojaoConnector exact = connectors.get(catalogName);
+        if (exact != null) return exact;
+        DojaoConnector found = null;
+        for (Map.Entry<String, DojaoConnector> e : connectors.entrySet()) {
+            if (e.getKey().equalsIgnoreCase(catalogName)) {
+                if (found != null) return null;   // 多个仅大小写不同的 catalog → 歧义不猜
+                found = e.getValue();
+            }
+        }
+        return found;
+    }
+
+    /** 存储中已注册 catalog 的规范名：精确优先，未命中按大小写不敏感唯一匹配；无/多个 → null。 */
+    private String canonicalCatalogName(String catalogName) {
+        if (catalogName == null) return null;
+        List<String> all = storage.listCatalogs();
+        for (String name : all) {
+            if (name.equals(catalogName)) return name;
+        }
+        String found = null;
+        for (String name : all) {
+            if (name.equalsIgnoreCase(catalogName)) {
+                if (found != null) return null;
+                found = name;
+            }
+        }
+        return found;
     }
 
     /** 已注册的 ConnectorFactory 类型（排序后，供错误提示 / 入参校验）。 */
@@ -454,7 +490,7 @@ public class MetaStore implements DojaoMetaService {
      * 列出指定 catalog 下的所有 schema。
      */
     public List<String> listAllSchemas(String catalog) {
-        DojaoConnector svc = connectors.get(catalog);
+        DojaoConnector svc = findConnector(catalog);
         if (svc == null) return List.of();
         return svc.listSchemas(catalog);
     }
@@ -463,7 +499,7 @@ public class MetaStore implements DojaoMetaService {
      * 列出指定 schema 下的所有 table。
      */
     public List<String> listAllTables(String catalog, String schema) {
-        DojaoConnector svc = connectors.get(catalog);
+        DojaoConnector svc = findConnector(catalog);
         if (svc == null) return List.of();
         return svc.listTables(catalog, schema);
     }
@@ -472,7 +508,7 @@ public class MetaStore implements DojaoMetaService {
      * 获取指定表的列信息。
      */
     public List<Column> getColumns(String catalog, String schema, String table) {
-        DojaoConnector svc = connectors.get(catalog);
+        DojaoConnector svc = findConnector(catalog);
         if (svc == null) return List.of();
         return svc.getTableColumns(catalog, schema, table);
     }
@@ -544,7 +580,7 @@ public class MetaStore implements DojaoMetaService {
      * 获取 schema 详细信息。
      */
     public Optional<Schema> getSchemaInfo(String catalog, String schema) {
-        DojaoConnector svc = connectors.get(catalog);
+        DojaoConnector svc = findConnector(catalog);
         if (svc == null) return Optional.empty();
         return svc.getSchema(catalog, schema);
     }
@@ -555,7 +591,7 @@ public class MetaStore implements DojaoMetaService {
      * 获取 table 详细信息。
      */
     public Optional<Table> getTableInfo(String catalog, String schema, String table) {
-        DojaoConnector svc = connectors.get(catalog);
+        DojaoConnector svc = findConnector(catalog);
         if (svc == null) return Optional.empty();
         return svc.getTable(catalog, schema, table);
     }
@@ -567,14 +603,14 @@ public class MetaStore implements DojaoMetaService {
      */
     @Override
     public boolean isCatalogRegistered(String catalog) {
-        return connectors.containsKey(catalog) || storage.catalogExists(catalog);
+        return findConnector(catalog) != null || canonicalCatalogName(catalog) != null;
     }
 
     /**
      * 检查 schema 是否存在。
      */
     public boolean schemaExists(String catalog, String schema) {
-        DojaoConnector svc = connectors.get(catalog);
+        DojaoConnector svc = findConnector(catalog);
         if (svc == null) return false;
         return svc.schemaExists(catalog, schema);
     }
@@ -583,7 +619,7 @@ public class MetaStore implements DojaoMetaService {
      * 检查 table 是否存在。
      */
     public boolean tableExists(String catalog, String schema, String table) {
-        DojaoConnector svc = connectors.get(catalog);
+        DojaoConnector svc = findConnector(catalog);
         if (svc == null) return false;
         return svc.tableExists(catalog, schema, table);
     }
@@ -592,7 +628,7 @@ public class MetaStore implements DojaoMetaService {
      * 检查 column 是否存在。
      */
     public boolean columnExists(String catalog, String schema, String table, String column) {
-        DojaoConnector svc = connectors.get(catalog);
+        DojaoConnector svc = findConnector(catalog);
         if (svc == null) return false;
         return svc.columnExists(catalog, schema, table, column);
     }

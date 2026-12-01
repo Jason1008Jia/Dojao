@@ -3963,8 +3963,16 @@ function bindRefreshGuard() {
 
 // ---------------- SQL 编辑器：草稿记忆 + Ctrl+Z 撤销 ----------------
 
-var SQL_UNDO_MAX = 200;                  // 撤销栈深度（步）
+var SQL_UNDO_MAX = 200;                  // 撤销栈深度上限（步）
 var SQL_UNDO_MERGE_MS = 400;             // 连续输入合并窗口：窗口内的键入算一步
+var SQL_UNDO_BUDGET_CHARS = 4000000;     // 撤销栈里保存的正文总字数上限（≈4MB），超了自动减少步数
+
+/** 长 SQL 降低撤销栈深度：快照是整段文本的副本，几百行 × 200 步会白占十几 MB。 */
+function sqlUndoDepth(textLength) {
+    if (!textLength || textLength <= 0) return SQL_UNDO_MAX;
+    var byBudget = Math.floor(SQL_UNDO_BUDGET_CHARS / textLength);
+    return Math.max(20, Math.min(SQL_UNDO_MAX, byBudget));
+}
 
 /** 编辑器当前状态的快照（值 + 光标/选区，撤销时一并还原）。 */
 function snapshotSqlEditor(input) {
@@ -4014,7 +4022,8 @@ function bindSqlEditor() {
             stack[idx] = cur;
         } else {
             stack.push(cur);
-            if (stack.length > SQL_UNDO_MAX) stack.shift();
+            var cap = sqlUndoDepth(cur.v.length);
+            while (stack.length > cap) stack.shift();
             idx = stack.length - 1;
         }
         lastAt = Date.now();

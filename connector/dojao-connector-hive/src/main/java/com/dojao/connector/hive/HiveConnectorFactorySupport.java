@@ -33,6 +33,8 @@ final class HiveConnectorFactorySupport {
                 + "CTAS 建表类型：external 建外部表（DROP 不删数据、不会被自动翻成 ACID 事务表）；"
                 + "managed 建管理表（manager 同义）");
         props.put("catalog.hive.batch.size", "可选。单批读取行数，默认取引擎默认批大小");
+        props.put("catalog.hive.batch.max.bytes", "可选。单页 Arrow 字节软上界（如 32M），默认 32MB；"
+                + "行数与字节先到先切，宽表靠它避免一页 10000 行把 Worker 堆撑爆");
         props.put("catalog.hive.partition.limit", "可选。分区枚举上限，默认 10000");
         props.put("catalog.hive.bucket.pruning", "可选，默认 true。分桶表桶裁剪开关 —— 分桶列被等值/IN 命中时只读命中桶文件");
         props.put("catalog.hive.acid.read", "可选，默认 false。ACID（事务表）读取开关 —— 开启后按写事务快照过滤 base/delta 并做行级删除/更新合并");

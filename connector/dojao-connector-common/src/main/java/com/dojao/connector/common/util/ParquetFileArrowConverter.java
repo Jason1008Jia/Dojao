@@ -74,8 +74,22 @@ import java.util.List;
  */
 public class ParquetFileArrowConverter implements AutoCloseable {
 
+    /**
+     * 单页 Arrow 字节软上界（默认 32MB，与 ORC / TEXT / JDBC 读取器同口径）。
+     * 只按行数分批时，宽行 + 嵌套数组表的 10000 行页在 Worker 上要再复制一两份，
+     * 十几个分片并发就会顶穿堆；行数到顶或页字节到顶都收批。
+     */
+    public static final long DEFAULT_MAX_BATCH_BYTES = 32L * 1024 * 1024;
+
+    /** 首批行数：小批试探真实行宽，随后按实测字节/行放大（见 {@link #adaptNextRows}）。 */
+    static final int INITIAL_BATCH_ROWS = 64;
+
     private final BufferAllocator allocator;
     private final int batchSize;
+    /** 单页字节软上界，见 {@link #DEFAULT_MAX_BATCH_BYTES}。 */
+    private final long maxBatchBytes;
+    /** 下一次要读的行数（1..batchSize，按上一页字节/行自适应）。 */
+    private int nextBatchRows;
     private final Schema arrowSchema;
     private final ParquetFileReader fileReader;
     private final MessageColumnIO columnIO;
@@ -121,7 +135,17 @@ public class ParquetFileArrowConverter implements AutoCloseable {
     public ParquetFileArrowConverter(BufferAllocator allocator, Path path, FileSystem fs,
                                      int batchSize, long start, long length,
                                      List<String> projection, boolean nestedNative) throws IOException {
-        this(allocator, path, fs.getConf(), batchSize, start, length, projection, nestedNative);
+        this(allocator, path, fs, batchSize, start, length, projection, nestedNative,
+                DEFAULT_MAX_BATCH_BYTES);
+    }
+
+    /** FileSystem 版全参数构造（Hive 连接器用）：列投影 + 嵌套类型模式 + 单页字节上界。 */
+    public ParquetFileArrowConverter(BufferAllocator allocator, Path path, FileSystem fs,
+                                     int batchSize, long start, long length,
+                                     List<String> projection, boolean nestedNative,
+                                     long maxBatchBytes) throws IOException {
+        this(allocator, path, fs.getConf(), batchSize, start, length, projection, nestedNative,
+                maxBatchBytes);
     }
 
     /**
@@ -162,8 +186,23 @@ public class ParquetFileArrowConverter implements AutoCloseable {
                                      Configuration conf, int batchSize,
                                      long start, long length, List<String> projection,
                                      boolean nestedNative) throws IOException {
+        this(allocator, path, conf, batchSize, start, length, projection, nestedNative,
+                DEFAULT_MAX_BATCH_BYTES);
+    }
+
+    /**
+     * 全参数构造：列投影 + 嵌套类型模式 + <b>单页字节上界</b>。
+     *
+     * @param maxBatchBytes 单页 Arrow 字节软上界（{@code <=0} 取 {@link #DEFAULT_MAX_BATCH_BYTES}）
+     */
+    public ParquetFileArrowConverter(BufferAllocator allocator, Path path,
+                                     Configuration conf, int batchSize,
+                                     long start, long length, List<String> projection,
+                                     boolean nestedNative, long maxBatchBytes) throws IOException {
         this.allocator = allocator;
         this.batchSize = batchSize;
+        this.maxBatchBytes = maxBatchBytes > 0 ? maxBatchBytes : DEFAULT_MAX_BATCH_BYTES;
+        this.nextBatchRows = Math.max(1, Math.min(batchSize, INITIAL_BATCH_ROWS));
         this.nestedNative = nestedNative;
         this.fileReader = ParquetFileReader.open(HadoopInputFile.fromPath(path, conf));
         this.parquetSchema = project(fileReader.getFooter().getFileMetaData().getSchema(), projection);
@@ -219,16 +258,17 @@ public class ParquetFileArrowConverter implements AutoCloseable {
     public Page convertNextBatch() throws IOException {
         if (exhausted) return Page.eof();
 
+        int wantRows = Math.max(1, Math.min(batchSize, nextBatchRows));
         List<FieldVector> vectors = createVectors(arrowSchema);
         int rowCount = 0;
-        while (rowCount < batchSize) {
+        while (rowCount < wantRows) {
             if (remainingRows == 0L && !advanceRowGroup()) break;
             if (remainingRows == 0L) continue;      // 空 row group：继续找下一个
-            long take = Math.min(batchSize - rowCount, remainingRows);
-            for (long i = 0; i < take; i++) {
-                fillRow(rowReader.read(), vectors, rowCount++);
-            }
-            remainingRows -= take;
+            // 逐行读：Parquet 可以在一批中间精确停下，行数到顶或页字节到顶都收批。
+            // 达到字节上界立即 break，剩余行留给下一次 convertNextBatch（remainingRows 已扣减）。
+            fillRow(rowReader.read(), vectors, rowCount++);
+            remainingRows--;
+            if (maxBatchBytes > 0L && estimatedBytes(vectors) >= maxBatchBytes) break;
         }
         if (rowCount == 0) {
             exhausted = true;
@@ -240,7 +280,30 @@ public class ParquetFileArrowConverter implements AutoCloseable {
             v.setValueCount(rowCount);
         }
         VectorSchemaRoot root = new VectorSchemaRoot(arrowSchema.getFields(), vectors, rowCount);
-        return Page.fromRoot(root);
+        Page page = Page.fromRoot(root);
+        adaptNextRows(page);
+        return page;
+    }
+
+    /**
+     * 当前已填充向量的 Arrow buffer 字节数 —— 与 {@link Page#getSizeInBytes()} 同口径。
+     * 含 Arrow 的容量预分配（可能略高），用它做「32MB 就收批」的闸门是偏保守的方向。
+     */
+    private static long estimatedBytes(List<FieldVector> vectors) {
+        long total = 0L;
+        for (FieldVector v : vectors) total += v.getBufferSize();
+        return total;
+    }
+
+    /** 按上一页实测「字节/行」反推下次行数，使单页落在 {@link #DEFAULT_MAX_BATCH_BYTES} 附近。 */
+    private void adaptNextRows(Page page) {
+        int rowsRead = page.getRowCount();
+        if (rowsRead <= 0) return;
+        long bytesPerRow = Math.max(1L, page.getSizeInBytes() / rowsRead);
+        long target = maxBatchBytes / bytesPerRow;
+        if (target < 1L) target = 1L;
+        if (target > batchSize) target = batchSize;
+        nextBatchRows = (int) target;
     }
 
     /** 打开下一个选中的 row group（跨 row group 拼接成连续页流）；已无更多返回 false。 */
@@ -791,6 +854,10 @@ public class ParquetFileArrowConverter implements AutoCloseable {
 
     public Schema getArrowSchema() { return arrowSchema; }
     public int getBatchSize() { return batchSize; }
+    /** 单页字节软上界（见 {@link #DEFAULT_MAX_BATCH_BYTES}）。 */
+    public long getMaxBatchBytes() { return maxBatchBytes; }
+    /** 下一次读 Parquet 用的行数（自适应，供探针断言）。 */
+    public int getNextBatchRows() { return Math.max(1, Math.min(batchSize, nextBatchRows)); }
 
     @Override
     public void close() throws IOException {

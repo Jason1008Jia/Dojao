@@ -466,7 +466,7 @@ public final class ScalarProjectOperator extends AbstractMeasurableOperator {
         int seen = 0;
         FieldVector last = null;
         for (int i = 0; i < schemaFields.size(); i++) {
-            if (schemaFields.get(i).getName().equals(name)) {
+            if (schemaFields.get(i).getName().equalsIgnoreCase(name)) {
                 seen++;
                 last = root.getVector(i);
                 if (seen == occurrence) return last;

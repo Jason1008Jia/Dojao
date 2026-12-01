@@ -384,12 +384,33 @@ public class FilterOperator extends AbstractMeasurableOperator {
      * {@code Planner.scanColumns}）；这里作为<b>最后一道防线</b>，把同类漏列从「静默空结果」
      * 变成一条能定位到谓词与实到列的错误。</p>
      */
+    /** 列名 CI 兜底：精确命中 → 原样；唯一 CI 匹配 → 实际列名；歧义/无匹配 → 原样。 */
+    private static String resolveColumnCi(VectorSchemaRoot root, String name) {
+        if (name == null || root.getVector(name) != null) {
+            return name;
+        }
+        String found = null;
+        for (Field f : root.getSchema().getFields()) {
+            if (f.getName().equalsIgnoreCase(name)) {
+                if (found != null && !found.equals(f.getName())) {
+                    return name;   // 歧义：多个大小写变体并存 → 不猜
+                }
+                found = f.getName();
+            }
+        }
+        return found != null ? found : name;
+    }
+
     private void checkColumnsPresent(Page input) {
         if (columnsChecked) {
             return;
         }
         columnsChecked = true;
         VectorSchemaRoot root = input.getRoot();
+        // 大小写不敏感兜底：谓词文本可能沿用用户书写大小写（如 id 对物理 ID），
+        // 精确未命中时按页 schema 唯一 CI 匹配改写为实际列名（歧义/无匹配保持原样，交给缺列报错）。
+        column = resolveColumnCi(root, column);
+        rightColumn = resolveColumnCi(root, rightColumn);
         for (String c : referencedColumns()) {
             if (root.getVector(c) == null) {
                 List<String> have = new ArrayList<>();

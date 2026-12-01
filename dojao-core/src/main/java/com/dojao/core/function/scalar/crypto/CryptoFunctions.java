@@ -55,14 +55,12 @@ public final class CryptoFunctions {
             ScalarSupport.requireArity("uuid", args, 0);
             return UUID.randomUUID().toString();
         });
-        reg("hash", "组合哈希 hash(a,b,...)（Java hashCode 组合 → long）", args -> {
+        reg("hash", "组合哈希 hash(a,b,...)（默认与 Hive hash() 逐位一致；-Ddojao.function.hash.compat=hive|java|legacy）", args -> {
             ScalarSupport.requireAtLeast("hash", args, 1);
-            int h = 0;
-            for (Object a : args) {
-                h = h * 31 + argHash(a);
-            }
-            return (long) h;
+            return HiveHashCompat.hash(args);
         });
+        System.err.printf("[hash] hash() 语义=%s（-Ddojao.function.hash.compat=hive|java|legacy）%n",
+                HiveHashCompat.configuredMode());
     }
 
     private static void reg(String name, String display, Function<Object[], Object> impl) {
@@ -71,12 +69,6 @@ public final class CryptoFunctions {
 
     private static byte[] bytes(Object v) {
         return v instanceof byte[] b ? b : ScalarSupport.string(v).getBytes(StandardCharsets.UTF_8);
-    }
-
-    private static int argHash(Object a) {
-        if (a == null) return 0;
-        if (a instanceof Number) return Double.hashCode(ScalarSupport.asDouble(a));
-        return ScalarSupport.string(a).hashCode();
     }
 
     private static String digest(String algorithm, byte[] data) {

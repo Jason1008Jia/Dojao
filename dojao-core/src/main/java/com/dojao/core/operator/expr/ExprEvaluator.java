@@ -97,6 +97,11 @@ public final class ExprEvaluator {
         for (int i = 0; i < schemaFields.size(); i++) {
             indexOf.putIfAbsent(schemaFields.get(i).getName(), i);
         }
+        // 小写键兜底（大小写不敏感）：表达式文本可能沿用用户书写大小写（如 id 对物理 ID），
+        // 精确未命中时仍能定位；精确键优先，同名取首个。
+        for (int i = 0; i < schemaFields.size(); i++) {
+            indexOf.putIfAbsent(schemaFields.get(i).getName().toLowerCase(Locale.ROOT), i);
+        }
         return indexOf;
     }
 
@@ -269,7 +274,7 @@ public final class ExprEvaluator {
     /** 静态返回数组的内置标量函数（整批全 NULL 时据此落 LIST 向量，而不是 Int64 兜底）。 */
     private static final Set<String> LIST_RETURNING_FUNCTIONS =
             Set.of("split", "from_str_to_array", "json_array_explode",
-                    "json_array_explode_with_separator");
+                    "json_array_explode_with_separator", "array_prefix");
 
     /** 全 NULL 结果的静态类型类别（决定输出向量类型）。 */
     private enum NullKind { NONE, STRING, DOUBLE, DECIMAL, BIGINT, BIT, LIST }

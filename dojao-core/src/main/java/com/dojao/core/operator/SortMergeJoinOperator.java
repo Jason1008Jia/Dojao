@@ -119,6 +119,7 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
     /** 左/右 join 键列（列裁剪必须保留；缺列会让 {@link #findFieldIndex} 落空 → 静默按第 0 列 join）。 */
     public List<String> getLeftKeyColumns() { return leftKeyColumns; }
     public List<String> getRightKeyColumns() { return rightKeyColumns; }
+    public JoinType getJoinType() { return joinType; }
 
     /**
      * 列裁剪后把声明列收窄到实际输入页的列集 —— 见
@@ -1825,6 +1826,7 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
             if (filled >= OUTPUT_BATCH_SIZE || bytes >= OUTPUT_BATCH_BYTES) flush();
             if (outVectors.isEmpty()) initOutputVectors(left, right);
             copyRow(left, li, right, ri);
+            fixMatchedJoinKeys(filled);
             bytes += srcRowBytes(left, li) + srcRowBytes(right, ri);
             filled++;
         }
@@ -1904,9 +1906,35 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
             if (filled >= OUTPUT_BATCH_SIZE || bytes >= OUTPUT_BATCH_BYTES) flush();
             if (outVectors.isEmpty()) initOutputVectors(lRoot, rRoot);
             copyRow(lRoot, li, rRoot, ri);
+            fixMatchedJoinKeys(filled);
             bytes += RowAccumulator.rowBytes(lRoot.getFieldVectors(), li)
                     + RowAccumulator.rowBytes(rRoot.getFieldVectors(), ri);
             filled++;
+        }
+
+        /**
+         * 匹配行 join key 对齐：一侧键为 NULL、另一侧非 NULL 时用非空侧补齐。
+         *
+         * <p>外连接在「右表只剩 join key」的退化 schema 下，部分页面形态会把匹配行的右键
+         * 写成 NULL；等值 join 两侧键必然相等，补齐后 {@code ColumnAlias} / {@code r.k IS NULL}
+         * / {@code to_date(r.k)} / {@code r.k+r.k2} 才能看到真实值。非匹配行保持 NULL 补位。</p>
+         */
+        private void fixMatchedJoinKeys(int row) {
+            if (joinType == JoinType.INNER || leftKeyColumns.isEmpty()
+                    || rightKeyColumns.isEmpty() || outVectors.isEmpty()) {
+                return;
+            }
+            for (int i = 0; i < leftKeyColumns.size() && i < rightKeyColumns.size(); i++) {
+                int li = findFieldIndex(leftSchema, leftKeyColumns.get(i));
+                int ri = findFieldIndex(rightSchema, rightKeyColumns.get(i));
+                FieldVector lv = outVectors.get(li);
+                FieldVector rv = outVectors.get(lCols + ri);
+                if (rv.isNull(row) && !lv.isNull(row)) {
+                    RowAccumulator.copyColumnBatch(lv, rv, row, row, 1);
+                } else if (lv.isNull(row) && !rv.isNull(row)) {
+                    RowAccumulator.copyColumnBatch(rv, lv, row, row, 1);
+                }
+            }
         }
 
         void appendLeftOrphanRow(VectorSchemaRoot lRoot, int li) {

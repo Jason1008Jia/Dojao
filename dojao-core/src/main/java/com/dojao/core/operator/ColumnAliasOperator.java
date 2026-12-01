@@ -119,7 +119,10 @@ public final class ColumnAliasOperator extends AbstractMeasurableOperator {
         List<Field> schemaFields = root.getSchema().getFields();
         int seen = 0;
         for (int i = 0; i < schemaFields.size(); i++) {
-            if (schemaFields.get(i).getName().equals(name)) {
+            // ★大小写不敏感：Planner 的 physOcc 按 normalize（小写）计算出现序号，
+            //   而 join 两侧的物理列名可能是 Id / ID / id。精确大小写匹配会让
+            //   「第 4 次出现」在 schema 里只数到 2 次 → 运行期报「同名列副本源列不存在」。
+            if (schemaFields.get(i).getName().equalsIgnoreCase(name)) {
                 seen++;
                 if (seen == occurrence) return root.getVector(i);
             }

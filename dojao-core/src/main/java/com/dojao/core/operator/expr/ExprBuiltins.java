@@ -45,6 +45,7 @@ public final class ExprBuiltins {
             "from_str_to_array",                     // JSON 数组文本 → 数组
             "json_array_explode",                    // JSON 数组文本 + 字段名 → 字段值数组
             "json_array_explode_with_separator",     // JSON 数组 + 分隔符 + 多 key → 拼接字符串数组
+            "array_prefix",                          // 数组每元素取前 N 段（不足 N 段的元素丢弃）→ 新数组
             "size");                                 // 数组长度（字符串长度用 length）
 
     /**
@@ -196,12 +197,72 @@ public final class ExprBuiltins {
                 return jsonFieldJoinArray(ExprEvaluator.string(args[0]),
                         ExprEvaluator.string(args[1]), paths);
             }
+            case "array_prefix": {
+                // array_prefix(array, delim, n) —— 遍历数组每个元素，按 delim（字面串）切分：
+                //   · 段数 >= n：保留前 n 段、用 delim 拼回；
+                //   · 段数 <  n：<b>整元素丢弃</b>（这是「取第 N 级」的语义）；
+                //   · NULL 元素丢弃；
+                // 返回新数组（长度 <= 原数组），保持剩余元素顺序，行数不变。
+                //
+                // 例：['125-06','125-06-06','125-06-06-37','125-06-06-38'] + '-' + 3
+                //   → ['125-06-06','125-06-06','125-06-06']
+                require(name, args, 3);
+                if (args[0] == null || args[1] == null || args[2] == null) return null;
+                List<String> source = stringArrayArg(name, args[0]);
+                String delim = ExprEvaluator.string(args[1]);
+                if (delim.isEmpty()) {
+                    throw new IllegalArgumentException("array_prefix 的分隔符不能为空");
+                }
+                int take = (int) ExprEvaluator.asLong(args[2]);
+                if (take < 1) {
+                    throw new IllegalArgumentException(
+                            "array_prefix 的段数必须 >= 1，实得: " + take);
+                }
+                // 分隔符按「字面串」切分（不是正则）：前缀语义下 '-'、'|' 都应按字符本身处理。
+                java.util.regex.Pattern pattern = splitPattern(java.util.regex.Pattern.quote(delim));
+                List<String> prefixOut = new ArrayList<>();
+                for (String s : source) {
+                    if (s == null) continue;             // NULL 元素丢弃
+                    String[] parts = pattern.split(s, -1);
+                    if (parts.length < take) continue;   // 不足 N 段：丢弃（不是原样保留）
+                    StringBuilder sb = new StringBuilder();
+                    for (int p = 0; p < take; p++) {
+                        if (p > 0) sb.append(delim);
+                        sb.append(parts[p]);
+                    }
+                    prefixOut.add(sb.toString());
+                }
+                return prefixOut;
+            }
             default:
                 throw new IllegalArgumentException("未内置函数: " + name);
         }
     }
 
     // ==================== 工具 ====================
+
+    /**
+     * {@code array_prefix} 的第一个参数：引擎数组（{@link java.util.Collection}）或 JSON 数组文本。
+     * 返回元素文本列表（NULL 元素保留为 null，由调用方决定丢弃）；无法识别时抛出可读错误。
+     */
+    private static List<String> stringArrayArg(String fn, Object v) {
+        if (v instanceof java.util.Collection<?> c) {
+            List<String> out = new ArrayList<>(c.size());
+            for (Object e : c) {
+                out.add(e == null ? null : ExprEvaluator.string(e));
+            }
+            return out;
+        }
+        if (v instanceof String s) {
+            List<String> parsed = jsonTextArray(s);
+            if (parsed != null) return parsed;
+            throw new IllegalArgumentException(
+                    fn + " 的第一个参数不是合法的 JSON 数组文本: " + s);
+        }
+        throw new IllegalArgumentException(
+                fn + " 的第一个参数必须是数组（array）或 JSON 数组文本，实得: "
+                        + v.getClass().getSimpleName());
+    }
 
     /** split 分隔符 → 编译好的正则（带缓存；非法正则报可读错误而不是每行抛一次）。 */
     private static java.util.regex.Pattern splitPattern(String regex) {

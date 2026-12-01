@@ -44,7 +44,10 @@ public class SemanticAnalyzer extends SqlBaseBaseVisitor<LogicalPlan> {
     private final MetaStore metaStore;
     private final List<SemanticError> errors = new ArrayList<>();
     private final Deque<Scope> scopeStack = new ArrayDeque<>();
-    private final Map<String, List<String>> cteDefinitions = new LinkedHashMap<>();
+    /** CTE 作用域：键为小写名（大小写不敏感），值保留定义时的规范名与列（下游 inlineCtes 按名精确匹配）。 */
+    private record CteEntry(String name, List<String> columns) { }
+
+    private final Map<String, CteEntry> cteDefinitions = new LinkedHashMap<>();
     private String currentCatalog = null;
     private String currentSchema = null;
 
@@ -82,7 +85,8 @@ public class SemanticAnalyzer extends SqlBaseBaseVisitor<LogicalPlan> {
         "COLLECT_LIST", "COLLECT_SET", "ARRAY_AGG",
         "COLLECT_MAP", "MAP_AGG", "COLLECT_ORDERED_LIST",
         // 按序取值：arg_max(value, order_key) / arg_min(value, order_key)
-        "ARG_MAX", "ARG_MIN",
+        // max_by / min_by 为等价的 Hive / Presto 写法，规划期归一化为 arg_max / arg_min
+        "ARG_MAX", "ARG_MIN", "MAX_BY", "MIN_BY",
         // 任意值：any(col) / any_value(col)
         "ANY", "ANY_VALUE",
         "STRING_AGG", "LISTAGG", "GROUP_CONCAT",
@@ -1253,7 +1257,7 @@ public class SemanticAnalyzer extends SqlBaseBaseVisitor<LogicalPlan> {
             // 本层 WITH 是新的 CTE 作用域：外层 CTE 仍可见，本层同名定义遮蔽外层；离开本层恢复外层。
             // 旧实现离开时直接 cteDefinitions.clear()，嵌套 WITH（CTE 体内 / 子查询内）会把外层
             // 已注册的 CTE 一并抹掉 —— 之后主查询再引用兄弟 CTE 就变成「表不存在」。
-            Map<String, List<String>> savedScope = new LinkedHashMap<>(cteDefinitions);
+            Map<String, CteEntry> savedScope = new LinkedHashMap<>(cteDefinitions);
             try {
                 // 解析 CTE，自上而下注册，嵌套 CTE 可引用已注册的 CTE
                 List<LogicalPlan.CteDef> cteDefs = new ArrayList<>();
@@ -1271,7 +1275,7 @@ public class SemanticAnalyzer extends SqlBaseBaseVisitor<LogicalPlan> {
                         validateDerivedColumnNames(innerPlan, cte);
                         columns = deriveDerivedTableColumns(innerPlan);
                     }
-                    cteDefinitions.put(cteName, columns);
+                    cteDefinitions.put(cteName.toLowerCase(), new CteEntry(cteName, columns));
                     cteDefs.add(new LogicalPlan.CteDef(cteName, columns, innerPlan));
                 }
                 LogicalPlan mainQuery = visit(ctx.queryNoWith());
@@ -1834,21 +1838,35 @@ public class SemanticAnalyzer extends SqlBaseBaseVisitor<LogicalPlan> {
      * 窗口排序 / join 输出 schema）各自按名字解析，可能取到不同出现位置 ⇒ 静默 0 行
      * （线上 2026-11-23：重复 {@code es_update_time} 导致 {@code rr=1} 过滤后结果为空）。</p>
      *
-     * <p>这里只在<b>显式</b>列（别名 / 列引用 / 表达式）上查重；{@code *} 展开不在本校验内
-     * （{@code select *} 包 join 同名列是常见写法，外层通常加限定引用）。</p>
+     * <p>显式列（别名 / 列引用 / 表达式）相互查重；<b>显式别名与 {@code *} 展开列</b>也查重
+     * —— {@code SELECT *, f(x) AS y FROM t} 而 t 本身有列 y 时，派生表里 y 出现两份，
+     * 外层按列名绑定只能命中其一（线上 2026-11-27：ES 平铺表自带 {@code job_name}，
+     * 查询又 {@code json_array_explode(...) AS job_name} ⇒ 投影型派生源拒绝下沉（派生列名与
+     * 基表列重名）→ 整侧派生表回退 A 方案物化 → 物化结果 540MB 撞
+     * {@code query.cte.wire.maxBytes=512MB} 直接失败）。{@code *} 展开列<b>之间</b>的重名
+     * （{@code select *} 包 join 同名列）仍不查（外层通常加限定引用）。</p>
      */
     private void validateDerivedColumnNames(LogicalPlan innerPlan, ParserRuleContext ctx) {
         if (innerPlan instanceof LogicalPlan.Select select) {
+            Set<String> starCols = starExpandedColumns(select);
             Map<String, String> seen = new LinkedHashMap<>();
             for (LogicalPlan.SelectItem item : select.selectItems()) {
                 String expr = item.expression() == null ? null : item.expression().text();
                 if (expr != null && expr.trim().endsWith("*")) continue;   // 星号展开不在此查重
-                String name = item.alias().orElseGet(() -> {
-                    if (expr == null) return "";
-                    String t = expr.trim();
-                    int dot = t.lastIndexOf('.');
-                    return dot >= 0 ? t.substring(dot + 1) : t;
-                });
+                String name;
+                if (item.alias().isPresent()) {
+                    name = item.alias().get();
+                    if (starCols.contains(name.toLowerCase(Locale.ROOT))) {
+                        error(ctx, "派生表/CTE 的输出列名重复: \"" + name
+                                + "\" —— 显式别名与 SELECT * 展开的同名基表列并存，外层按列名绑定"
+                                + "只能命中其中一个（取错列 / 静默 0 行；大派生表还会因此无法流式下沉，"
+                                + "物化后撞 query.cte.wire.maxBytes）。请给别名改名，如 "
+                                + name + "_2");
+                        continue;   // 已按星号重名报错，不再叠加通用重名
+                    }
+                } else {
+                    name = deriveItemName(expr);
+                }
                 if (name.isEmpty()) continue;
                 String prev = seen.putIfAbsent(name.toLowerCase(Locale.ROOT), name);
                 if (prev != null) {
@@ -1861,6 +1879,38 @@ public class SemanticAnalyzer extends SqlBaseBaseVisitor<LogicalPlan> {
         } else if (innerPlan instanceof LogicalPlan.SetOperation so) {
             validateDerivedColumnNames(so.left(), ctx);
         }
+    }
+
+    /** 无别名项的推导列名（表达式原始文本；列引用去掉限定符）。 */
+    private static String deriveItemName(String expr) {
+        if (expr == null) return "";
+        String t = expr.trim();
+        int dot = t.lastIndexOf('.');
+        return dot >= 0 ? t.substring(dot + 1) : t;
+    }
+
+    /** {@code SELECT *} / {@code q.*} 展开出的列名（小写；与 {@link #deriveDerivedTableColumns} 同口径）。 */
+    private static Set<String> starExpandedColumns(LogicalPlan.Select select) {
+        Set<String> names = new LinkedHashSet<>();
+        for (LogicalPlan.SelectItem item : select.selectItems()) {
+            String text = item.expression() == null ? null : item.expression().text();
+            if (text == null || !text.trim().endsWith("*")) continue;
+            String t = text.trim();
+            String qualifier = t.contains(".")
+                    ? t.substring(0, t.lastIndexOf('.')).trim()
+                    : null;
+            for (LogicalPlan.ResolvedRelation rel : select.fromRelations()) {
+                String relAlias = rel.alias().orElse(rel.table());
+                if (qualifier == null
+                        || relAlias.equalsIgnoreCase(qualifier)
+                        || rel.table().equalsIgnoreCase(qualifier)) {
+                    for (String c : rel.columns()) {
+                        names.add(c.toLowerCase(Locale.ROOT));
+                    }
+                }
+            }
+        }
+        return names;
     }
 
     /**
@@ -1892,10 +1942,14 @@ public class SemanticAnalyzer extends SqlBaseBaseVisitor<LogicalPlan> {
                             }
                         }
                     } else {
-                        // 去掉表别名限定符: "c.product_name" → "product_name"
-                        String colName = text.contains(".")
-                                ? text.substring(text.lastIndexOf('.') + 1)
-                                : text;
+                        // 裸列：优先取分析期绑定到的物理列名（大小写与数据源一致）；
+                        // 无绑定（程序化构建）时回落「剥表别名限定符」文本推导。
+                        String colName = resolvedBareColumnName(item.expression());
+                        if (colName == null) {
+                            colName = text.contains(".")
+                                    ? text.substring(text.lastIndexOf('.') + 1)
+                                    : text;
+                        }
                         cols.add(colName);
                     }
                 }
@@ -1914,6 +1968,20 @@ public class SemanticAnalyzer extends SqlBaseBaseVisitor<LogicalPlan> {
             return deriveDerivedTableColumns(w.query());
         }
         return List.of();
+    }
+
+    /** 裸列表达式的已解析物理列名：OpaqueExpr 恰 1 条绑定且文本是 {@code col} / {@code a.col} → 绑定列名；否则 null。 */
+    private static String resolvedBareColumnName(Expression expr) {
+        if (!(expr instanceof Expression.OpaqueExpr opaque)
+                || opaque.resolvedColumns().size() != 1) {
+            return null;
+        }
+        String text = opaque.originalText();
+        if (text == null
+                || !text.trim().matches("[\\p{L}_][\\p{L}\\p{N}_$]*(\\.[\\p{L}_][\\p{L}\\p{N}_$]*)?")) {
+            return null;
+        }
+        return opaque.resolvedColumns().get(0).columnName();
     }
 
     @Override
@@ -1953,11 +2021,11 @@ public class SemanticAnalyzer extends SqlBaseBaseVisitor<LogicalPlan> {
             case null, default -> { return null; }
         }
 
-        // 1) CTE 优先 —— 单段表名先查 CTE 定义
-        if (parts.size() == 1 && cteDefinitions.containsKey(parts.get(0))) {
-            String cteName = parts.get(0);
-            List<String> columns = cteDefinitions.get(cteName);
-            return new Scope.RelationInfo("", "", cteName, cteName, columns);
+        // 1) CTE 优先 —— 单段表名先查 CTE 定义（大小写不敏感；关系名取定义时的规范名，
+        //    下游 Planner.inlineCtes 按 rel.table() 精确匹配 CteDef.name）
+        CteEntry cte = parts.size() == 1 ? cteDefinitions.get(parts.get(0).toLowerCase()) : null;
+        if (cte != null) {
+            return new Scope.RelationInfo("", "", cte.name(), cte.name(), cte.columns());
         }
 
         // 2) 实体表 —— 通过 MetaStore 逐级校验

@@ -1378,6 +1378,14 @@ pre.sql-highlight {
 }
 /* display:block 才能接受 transform（行内元素上的 transform 不生效）—— 位移靠它跟住 textarea 的滚动 */
 pre.sql-highlight code { font: inherit; white-space: inherit; display: block; }
+/* 每行一个**块级**容器：每行的折行/行高在自己的盒子里算 ——
+   改一行只让这一行（以及其后行的纵向位置）重排，其余行的文字排版原样复用。
+   ★不能用 display:contents：那样所有行融进 <code> 的同一个内联流，改一个字符会让整篇
+   （几千行）重新折行，长 SQL 下每次按键是十几~几十 ms 的强制布局（实测 3000 行 50ms+）。
+   min-height 保空行高度：没有行盒的空块高度为 0，而 textarea 的空行占满一行高（1.6em），
+   不补就整体错位；1lh 与 line-height 严格一致，1.6em 是给不支持 lh 的浏览器的兜底。
+   ★块与块之间不能有任何文本节点（白空格会被 pre-wrap 画成空行）—— DOM 只由 JS 建 span。 */
+pre.sql-highlight code .sql-line { display: block; min-height: 1.6em; min-height: 1lh; }
 
 /* SQL 输入框：占屏幕高度一半。文字**透明**、只留光标色 —— 颜色全部由垫层提供 */
 textarea.sql-editor {

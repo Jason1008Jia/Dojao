@@ -462,12 +462,17 @@ public interface DojaoConnector extends DataSourceMetaService {
      * 规划并行扫描分区，返回每个分区的独立读请求（已带分区谓词）。
      * 返回空列表 → 无法分区，调用方退化为单分区整表扫描。
      *
-     * <p>默认实现：单列数值主键 MIN/MAX 范围均分；无主键 / 非数值主键返回空。
+     * <p>默认实现：单列整型主键 MIN/MAX 范围均分；无主键 / 非整型主键返回空。
      * 各连接器覆写，在主键分区失败时链式追加方言兜底，确保大表无主键也能并行扫：</p>
      * <ul>
      *   <li>PostgreSQL → ctid 物理行号范围分区（零索引依赖，总 I/O 恰 1 倍）</li>
-     *   <li>MySQL → 数值列范围分区，再无数值列退 LIMIT/OFFSET 均分</li>
+     *   <li>MySQL / TiDB / Doris / SQL Server / Oracle → 整型列范围分区（可空列补 {@code IS NULL}
+     *       分片），无整型列则返回空 = 单切片整表扫描</li>
      * </ul>
+     *
+     * <p><b>禁止用无 ORDER BY 的 LIMIT/OFFSET 均分做兜底</b>：偏移分页的顺序不受保证
+     * （并行读 / 并发写入 / 堆表重排），页与页之间会漏行或重行且不报错 —— 反连接
+     * （{@code WHERE b.key IS NULL}）会把漏掉的行误报成对端缺失。</p>
      *
      * @param request     已列裁剪 / 谓词下推的基础读请求
      * @param parallelism 期望并行分区数（&lt;=1 或请求自带 limit/offset 时返回空，不分区）
@@ -486,10 +491,15 @@ public interface DojaoConnector extends DataSourceMetaService {
     /**
      * 把 [min, max] 均分成 {@code parallelism} 段，每段生成一个带 {@code key >= a AND key <= b}
      * 范围谓词的读请求（与请求原有过滤条件以 AND 合入）。连接器兜底方案可复用。
+     *
+     * <p><b>契约：分片必须恰好覆盖 [min, max]。</b>{@code max - min + 1} 在 long 上溢出时
+     * （跨度 &gt; 2^63）直接返回空列表，由调用方退化为单切片整表扫描 —— 继续切分会得到
+     * 只覆盖 min 附近极小一段的分片，其余行<b>静默漏读</b>。</p>
      */
     static List<ReadRequest> splitRangePartitions(ReadRequest request, String key,
                                                   long min, long max, int parallelism) {
         long span = max - min + 1;
+        if (span <= 0) return List.of();   // 溢出：无法保证覆盖，放弃切分
         long step = span / parallelism + (span % parallelism == 0 ? 0 : 1);
         if (step <= 0) step = 1;
         List<ReadRequest> parts = new ArrayList<>();

@@ -190,6 +190,19 @@ public class Page implements AutoCloseable {
                     if (seen == k) { idx = i; break; }
                 }
             }
+            if (idx < 0) {
+                // ★SQL 标识符大小写不敏感：派生表 `SELECT ID AS id` 在上游页里可能仍是
+                //   `ID`（列裁剪/派生流水线把别名折叠成源列名）。精确名未命中时按第 k 次
+                //   大小写不敏感出现回退；否则会静默产出 0 列页，下游 HashPartition 报
+                //   「哈希分布键列 "id" 不在输入页中（实到列：[]）」。
+                int seenCi = 0;
+                for (int i = 0; i < schemaFields.size(); i++) {
+                    if (schemaFields.get(i).getName().equalsIgnoreCase(name)) {
+                        seenCi++;
+                        if (seenCi == k) { idx = i; break; }
+                    }
+                }
+            }
             if (idx < 0) continue;   // 名字不存在（含第 k 次超出实际列数）→ 静默跳过
             org.apache.arrow.vector.types.pojo.Field field = schemaFields.get(idx);
             fields.add(field);

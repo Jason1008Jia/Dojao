@@ -112,7 +112,7 @@ public final class ExprTypeInference {
                     ArrowType.Utf8.INSTANCE;
             // 数组返回函数：子列恒为 Utf8（元素 Field 由 toField 补齐）
             case "split", "from_str_to_array", "json_array_explode",
-                 "json_array_explode_with_separator" -> ArrowType.List.INSTANCE;
+                 "json_array_explode_with_separator", "array_prefix" -> ArrowType.List.INSTANCE;
             // 数组长度 → BIGINT（字符串长度 length 同口径，见 ExprBuiltins.length）
             case "size" -> INT64;
             default -> null;

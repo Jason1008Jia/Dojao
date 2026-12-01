@@ -86,31 +86,63 @@ public class Scope {
      * 非限定列名：在所有关系中搜索。
      */
     private ResolveResult resolveUnqualified(String colName) {
+        // 精确匹配优先：精确命中的写法是权威大小写，保持原有歧义语义
         List<RelationInfo> matched = new ArrayList<>();
         for (RelationInfo rel : byAlias.values()) {
             if (rel.columns().contains(colName)) {
                 matched.add(rel);
             }
         }
+        if (!matched.isEmpty()) {
+            if (matched.size() > 1) {
+                List<String> tableNames = matched.stream()
+                    .map(RelationInfo::alias)
+                    .toList();
+                return new ResolveResult(Optional.empty(),
+                    List.of(new SemanticError(
+                        "Column '" + colName + "' is ambiguous -- found in tables: "
+                            + tableNames)));
+            }
+            RelationInfo rel = matched.get(0);
+            return new ResolveResult(
+                Optional.of(new Expression.ColumnRef(rel.alias(), colName)),
+                List.of()
+            );
+        }
 
-        if (matched.isEmpty()) {
+        // 精确未命中 → 大小写不敏感回退：全作用域唯一命中才绑定，并归一化为物理列名
+        List<RelationInfo> ciMatched = new ArrayList<>();
+        List<String> ciNames = new ArrayList<>();
+        for (RelationInfo rel : byAlias.values()) {
+            CiMatch m = ciMatch(rel.columns(), colName);
+            if (m.ambiguous()) {
+                return new ResolveResult(Optional.empty(),
+                    List.of(new SemanticError(
+                        "Column '" + colName + "' is ambiguous in table '" + rel.alias()
+                            + "' (case-insensitive match)")));
+            }
+            if (m.name() != null) {
+                ciMatched.add(rel);
+                ciNames.add(m.name());
+            }
+        }
+        if (ciMatched.isEmpty()) {
             return new ResolveResult(Optional.empty(),
                 List.of(new SemanticError(
                     "Column '" + colName + "' is not found in any table in scope")));
         }
-        if (matched.size() > 1) {
-            List<String> tableNames = matched.stream()
+        if (ciMatched.size() > 1) {
+            List<String> tableNames = ciMatched.stream()
                 .map(RelationInfo::alias)
                 .toList();
             return new ResolveResult(Optional.empty(),
                 List.of(new SemanticError(
-                    "Column '" + colName + "' is ambiguous -- found in tables: "
-                        + tableNames)));
+                    "Column '" + colName + "' is ambiguous (case-insensitive match) -- "
+                        + "found in tables: " + tableNames)));
         }
 
-        RelationInfo rel = matched.get(0);
         return new ResolveResult(
-            Optional.of(new Expression.ColumnRef(rel.alias(), colName)),
+            Optional.of(new Expression.ColumnRef(ciMatched.get(0).alias(), ciNames.get(0))),
             List.of()
         );
     }
@@ -130,17 +162,28 @@ public class Scope {
                     "Table or alias '" + qualifier + "' is not found in scope")));
         }
 
+        String resolved = colName;
         if (!rel.columns().contains(colName)) {
-            return new ResolveResult(Optional.empty(),
-                List.of(new SemanticError(
-                    "Column '" + colName + "' not found in table '" + qualifier
-                        + "' (columns: " + rel.columns() + ")")));
+            CiMatch m = ciMatch(rel.columns(), colName);
+            if (m.ambiguous()) {
+                return new ResolveResult(Optional.empty(),
+                    List.of(new SemanticError(
+                        "Column '" + colName + "' is ambiguous in table '" + qualifier
+                            + "' (case-insensitive match)")));
+            }
+            if (m.name() == null) {
+                return new ResolveResult(Optional.empty(),
+                    List.of(new SemanticError(
+                        "Column '" + colName + "' not found in table '" + qualifier
+                            + "' (columns: " + rel.columns() + ")")));
+            }
+            resolved = m.name();
         }
 
         // 归一化为关系规范别名（与 resolveUnqualified / resolveQualifiedWithParts 对齐）：
         // 消费方（列裁剪/谓词下推）按 rel.alias().orElse(rel.table()) 匹配，用户写的 qualifier 可能是表名。
         return new ResolveResult(
-            Optional.of(new Expression.ColumnRef(rel.alias(), colName)),
+            Optional.of(new Expression.ColumnRef(rel.alias(), resolved)),
             List.of()
         );
     }
@@ -174,16 +217,55 @@ public class Scope {
                         + String.join(".", parts) + "' -- table not found in scope")));
         }
 
+        String resolved = colName;
         if (!matched.columns().contains(colName)) {
-            return new ResolveResult(Optional.empty(),
-                List.of(new SemanticError(
-                    "Column '" + colName + "' not found in table '"
-                        + matched.tableName() + "'")));
+            CiMatch m = ciMatch(matched.columns(), colName);
+            if (m.ambiguous()) {
+                return new ResolveResult(Optional.empty(),
+                    List.of(new SemanticError(
+                        "Column '" + colName + "' is ambiguous in table '"
+                            + matched.tableName() + "' (case-insensitive match)")));
+            }
+            if (m.name() == null) {
+                return new ResolveResult(Optional.empty(),
+                    List.of(new SemanticError(
+                        "Column '" + colName + "' not found in table '"
+                            + matched.tableName() + "'")));
+            }
+            resolved = m.name();
         }
 
         return new ResolveResult(
-            Optional.of(new Expression.ColumnRef(matched.alias(), colName)),
+            Optional.of(new Expression.ColumnRef(matched.alias(), resolved)),
             List.of()
         );
+    }
+
+    /** 大小写不敏感匹配：name=命中的物理列名（null 未命中）；ambiguous=表内存在多个仅大小写不同的候选。 */
+    private record CiMatch(String name, boolean ambiguous) {
+        static CiMatch none() {
+            return new CiMatch(null, false);
+        }
+
+        static CiMatch found(String name) {
+            return new CiMatch(name, false);
+        }
+
+        static CiMatch multiple() {
+            return new CiMatch(null, true);
+        }
+    }
+
+    private static CiMatch ciMatch(List<String> columns, String name) {
+        String found = null;
+        for (String col : columns) {
+            if (col.equalsIgnoreCase(name)) {
+                if (found != null && !found.equals(col)) {
+                    return CiMatch.multiple();
+                }
+                found = col;
+            }
+        }
+        return found == null ? CiMatch.none() : CiMatch.found(found);
     }
 }

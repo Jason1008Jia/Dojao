@@ -273,8 +273,17 @@ public final class StageScheduler {
 
         /** true = 投影型派生源（单层表达式投影 或 A2 多层投影阶段链）。 */
         public boolean isProjection() {
-            return (projections != null && !projections.isEmpty())
-                    || (projectionStages != null && !projectionStages.isEmpty());
+            if ((projections != null && !projections.isEmpty())
+                    || (projectionStages != null && !projectionStages.isEmpty())) {
+                return true;
+            }
+            // 纯裸列投影（逐行表达式为空，见 Planner.DerivedPlan.isProjection 同款判定）：
+            // 无聚合 / 分组键 / 窗口 / CASE 派生列 ⇒ 仍是「扫基表 → 按 join 键分区直送」，
+            // 必须走投影通道；掉进聚合通道会产出 0 列页（下游报「哈希分布键列不在输入页中」）。
+            return window == null
+                    && (innerKeys == null || innerKeys.isEmpty())
+                    && (aggregations == null || aggregations.isEmpty())
+                    && (caseProjections == null || caseProjections.isEmpty());
         }
 
         /** true = 窗口型派生源（无聚合，单窗口组窗口函数）。 */
@@ -3336,8 +3345,16 @@ public final class StageScheduler {
         boolean projectionSource = projections != null && !projections.isEmpty();
         boolean stageSource = projectionStages != null && !projectionStages.isEmpty();
         boolean windowSource = window != null;
-        // 「无聚合中间层」的两类：单层派生列（projections）与多层投影阶段链（stages）
-        boolean projectionLike = projectionSource || stageSource;
+        // 纯裸列投影（逐行表达式为空：大小写别名折叠回物理列名后 projections 为空）——
+        // 无聚合 / 分组键 / 窗口 / CASE 派生列，与投影型同通道；不认会掉进聚合通道产出 0 列页。
+        boolean bareProjection = !windowSource
+                && (projections == null || projections.isEmpty())
+                && !stageSource
+                && (aggregations == null || aggregations.isEmpty())
+                && (innerKeys == null || innerKeys.isEmpty())
+                && (caseProjections == null || caseProjections.isEmpty());
+        // 「无聚合中间层」三类：单层派生列（projections）、多层投影阶段链（stages）、纯裸列投影
+        boolean projectionLike = projectionSource || stageSource || bareProjection;
         // peer 扫描按查询已裁剪的列集收窄：join 输出物理宽度 = 左通道 + 右通道（各为裁剪后流），
         // 恰好等于 outCols —— 避免回传全量 peer 行（查询只引用少数列时省带宽，列序/宽度不漂移）。
         ReadRequest peerBase = ReadRequest.of(peerCatalog, peerSchema, peerTable);
@@ -3356,13 +3373,14 @@ public final class StageScheduler {
         // 二者都不可得 → null（Worker 退回「收到过右页才知道类型」的旧行为）。
         List<Field> derivedFields = windowSource
                 ? windowSideFields(innerProbe, innerRequest, window)
-                : projectionSource
-                    ? projectionSideFields(innerProbe, innerRequest, projections, projectionOutputColumns)
-                    : stageSource
+                : projectionLike
+                    ? (stageSource
                         ? projectionStageSideFields(innerProbe, innerRequest, projectionStages,
                                 projectionOutputColumns)
-                        : derivedSideFields(innerProbe, innerRequest, innerKeys, aggregations, projs,
-                                outerKeys, outerAggregations);
+                        : projectionSideFields(innerProbe, innerRequest,
+                                projections == null ? List.of() : projections, projectionOutputColumns))
+                    : derivedSideFields(innerProbe, innerRequest, innerKeys, aggregations, projs,
+                            outerKeys, outerAggregations);
         // 声明列必须与上面的裁剪后扫描一致（否则空 build 桶退回声明值时列数与实收页不同 → 下游越界）
         List<Field> peerFields = rightFieldsOf(peerProbe, peerCatalog, peerSchema, peerTable, peerColumns);
         List<Field> buildFields = derivedOnLeft ? peerFields : derivedFields;

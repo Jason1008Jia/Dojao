@@ -549,6 +549,12 @@ public class DistributedDerivedJoinOperator extends AbstractDistributedOperator
         return projections == null ? List.of() : projections;
     }
 
+    /** 纯裸列投影（逐行表达式为空；无聚合 / 分组键 / 窗口 / CASE 派生列）—— 与投影型同通道。 */
+    private boolean bareProjection() {
+        return window == null && projectionStages.isEmpty() && projections == null
+                && innerKeys.isEmpty() && aggregations.isEmpty() && caseProjections.isEmpty();
+    }
+
     /** A2 多层投影阶段（空 = 单层投影 / 聚合 / 窗口派生源）。只读访问器，供探针用。 */
     public List<FragmentSpec.ProjectionStage> projectionStages() {
         return projectionStages;
@@ -583,10 +589,10 @@ public class DistributedDerivedJoinOperator extends AbstractDistributedOperator
             if (wf != null) {
                 derived.addAll(wf);
             }
-        } else if (projections != null) {
+        } else if (projections != null || bareProjection()) {
             // 投影型：声明输出列（Producer 物化派生列后裁回）—— 与 StageScheduler 的声明列同源
             List<Field> pf = StageScheduler.projectionSideFields(innerProbe, innerRequest,
-                    projections, projectionOutputColumns);
+                    projections(), projectionOutputColumns);
             if (pf != null) {
                 derived.addAll(pf);
             }

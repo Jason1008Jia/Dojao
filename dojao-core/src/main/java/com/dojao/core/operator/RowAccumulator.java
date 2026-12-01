@@ -344,6 +344,8 @@ public class RowAccumulator implements Slot {
      */
     static Object readKeyValue(FieldVector vec, int row) {
         if (vec.isNull(row)) return NULL_KEY;
+        // BitVector 位压缩：不能按 typeWidthOf=1 去 dataBuffer 读第 row 个字节。
+        if (vec instanceof BitVector bv) return bv.get(row) != 0 ? 1L : 0L;
         ArrowType type = vec.getField().getType();
         int tw = typeWidthOf(type);
         if (tw > 0 && tw <= 8) {
@@ -409,6 +411,15 @@ public class RowAccumulator implements Slot {
                     ((FixedSizeListVector) dst).getDataVector(),
                     (int) ((long) srcOff * listSize), (int) ((long) dstOff * listSize),
                     (int) ((long) count * listSize));
+            return;
+        }
+        // ★BitVector 是位压缩存储（1 bit/行），不能走下面的「定长列按 1 字节/行 memcpy」路径：
+        //   用 data buffer 容量做扩容判断、再 setBytes(count) 会按字节越界（线上
+        //   `b.pid IS NULL` 作为布尔输出列时 7572 行 → IndexOutOfBounds range(0,1024)）。
+        if (src instanceof BitVector sb && dst instanceof BitVector db) {
+            while (db.getValueCapacity() < dstOff + count) db.reAlloc();
+            for (int r = 0; r < count; r++) db.setSafe(dstOff + r, sb.get(srcOff + r));
+            copyValidityBits(src, dst, srcOff, dstOff, count);
             return;
         }
         int tw = typeWidthOf(type);
@@ -493,6 +504,8 @@ public class RowAccumulator implements Slot {
      */
     static int keyHash(FieldVector vec, int row) {
         if (vec == null || row < 0 || vec.isNull(row)) return 0;
+        // BitVector 位压缩：不能按 1 字节/行读 dataBuffer；布尔键仅有 0/1 两个值。
+        if (vec instanceof BitVector bv) return bv.get(row) != 0 ? 1231 : 1237;
         ArrowType type = vec.getField().getType();
         int tw = typeWidthOf(type);
         if (tw > 0 && tw <= 8 && !(type instanceof ArrowType.FloatingPoint)) {

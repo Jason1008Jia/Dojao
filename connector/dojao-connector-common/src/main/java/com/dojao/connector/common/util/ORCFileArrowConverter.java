@@ -57,10 +57,37 @@ import java.util.List;
  */
 public class ORCFileArrowConverter implements AutoCloseable {
 
+    /**
+     * 单页 Arrow 字节软上界（默认 32MB，与 {@link TextFileArrowConverter#DEFAULT_MAX_BATCH_BYTES}、
+     * {@code JdbcArrowConverter} 同口径）。
+     *
+     * <p><b>为什么 ORC 也要字节上界</b>：只按 {@code hive.batch.size}（默认 10000 行）建
+     * {@code VectorizedRowBatch} 时，宽行表（几十列 + 数组 + 大 JSON 串）单批的 ORC 原生缓冲
+     * <b>在堆上</b>、Arrow 页在堆外，两者都要上百 MB；Worker 同时跑十几个分片，几千个 10000 行
+     * 的宽页就能把 {2.5g} 堆打穿（线上 {@code staging_es_to_skb_info_flat} 的
+     * {@code insert ... select *} 即此形态）。行数到顶或<b>页字节</b>到顶都收批，宽表自然退化为
+     * 「几百行一页」，窄表仍走满 10000 行。</p>
+     *
+     * <p>行批大小是<b>自适应</b>的：首批 {@link #INITIAL_BATCH_ROWS} 行探宽度，之后按上一页实测
+     * 的「字节/行」反推本次行数，使单页落在本上界附近。单行本身超上界时仍按 1 行出页
+     * （与 TEXT 的单行上限同理，不能把一行拆开）。</p>
+     */
+    public static final long DEFAULT_MAX_BATCH_BYTES = 32L * 1024 * 1024;
+
+    /**
+     * 首批行数：先小批试探真实行宽，避免「第一页就 10000 行宽行」直接撑爆堆。
+     * 窄表只多一页（随后立刻放大到 {@code batchSize}），代价可忽略。
+     */
+    static final int INITIAL_BATCH_ROWS = 64;
+
     private final BufferAllocator allocator;
     private final Reader reader;
     private final RecordReader rows;
     private final int batchSize;
+    /** 单页字节软上界，见 {@link #DEFAULT_MAX_BATCH_BYTES}。 */
+    private final long maxBatchBytes;
+    /** 下一次 {@code createRowBatch} 的行数（1..batchSize，按上一页字节/行自适应）。 */
+    private int nextBatchRows;
     private final Schema arrowSchema;
     /** 本次读取用的 ORC schema —— 有投影时是投影后的子 schema，否则是全 schema。 */
     private final TypeDescription readSchema;
@@ -77,6 +104,8 @@ public class ORCFileArrowConverter implements AutoCloseable {
                                   Configuration conf, int batchSize) throws IOException {
         this.allocator = allocator;
         this.batchSize = batchSize;
+        this.maxBatchBytes = DEFAULT_MAX_BATCH_BYTES;
+        this.nextBatchRows = Math.max(1, Math.min(batchSize, INITIAL_BATCH_ROWS));
         this.nestedNative = true;
         this.reader = OrcFile.createReader(path, OrcFile.readerOptions(conf));
         this.readSchema = reader.getSchema();
@@ -133,8 +162,22 @@ public class ORCFileArrowConverter implements AutoCloseable {
     public ORCFileArrowConverter(BufferAllocator allocator, Path path, FileSystem fs, int batchSize,
                                   long start, long length, List<String> projection,
                                   boolean nestedNative) throws IOException {
+        this(allocator, path, fs, batchSize, start, length, projection, nestedNative,
+                DEFAULT_MAX_BATCH_BYTES);
+    }
+
+    /**
+     * 全参数构造：列投影 + 嵌套类型模式 + <b>单页字节上界</b>。
+     *
+     * @param maxBatchBytes 单页 Arrow 字节软上界（{@code <=0} 取 {@link #DEFAULT_MAX_BATCH_BYTES}）
+     */
+    public ORCFileArrowConverter(BufferAllocator allocator, Path path, FileSystem fs, int batchSize,
+                                  long start, long length, List<String> projection,
+                                  boolean nestedNative, long maxBatchBytes) throws IOException {
         this.allocator = allocator;
         this.batchSize = batchSize;
+        this.maxBatchBytes = maxBatchBytes > 0 ? maxBatchBytes : DEFAULT_MAX_BATCH_BYTES;
+        this.nextBatchRows = Math.max(1, Math.min(batchSize, INITIAL_BATCH_ROWS));
         this.nestedNative = nestedNative;
         long t0 = System.nanoTime();
         this.reader = OrcFile.createReader(path,
@@ -188,7 +231,9 @@ public class ORCFileArrowConverter implements AutoCloseable {
     public Page convertNextBatch() throws IOException {
         if (exhausted) return Page.eof();
 
-        VectorizedRowBatch orcBatch = readSchema.createRowBatch(batchSize);
+        // 行批大小自适应：上一页实测的行宽决定这一次拿多少行（见 DEFAULT_MAX_BATCH_BYTES）。
+        int wantRows = Math.max(1, Math.min(batchSize, nextBatchRows));
+        VectorizedRowBatch orcBatch = readSchema.createRowBatch(wantRows);
         if (!rows.nextBatch(orcBatch)) {
             exhausted = true;
             return Page.eof();
@@ -203,7 +248,26 @@ public class ORCFileArrowConverter implements AutoCloseable {
         }
 
         VectorSchemaRoot root = new VectorSchemaRoot(arrowSchema.getFields(), vectors, rowCount);
-        return Page.fromRoot(root);
+        Page page = Page.fromRoot(root);
+        adaptNextRows(page);
+        return page;
+    }
+
+    /**
+     * 按本页实测的「字节/行」反推下一次的 ORC 行批大小，让页稳定落在
+     * {@link #DEFAULT_MAX_BATCH_BYTES} 附近：宽表自动变小、窄表自动回到 {@code batchSize}。
+     *
+     * <p>这里用 {@link Page#getSizeInBytes()}（向量 buffer 大小之和）—— 正是后续
+     * {@code sliceRows} / 回传要再复制一份的量，比行数更能代表真实内存压力。</p>
+     */
+    private void adaptNextRows(Page page) {
+        int rowsRead = page.getRowCount();
+        if (rowsRead <= 0) return;
+        long bytesPerRow = Math.max(1L, page.getSizeInBytes() / rowsRead);
+        long target = maxBatchBytes / bytesPerRow;
+        if (target < 1L) target = 1L;
+        if (target > batchSize) target = batchSize;
+        nextBatchRows = (int) target;
     }
 
     // ==================== Schema 构建 ====================
@@ -402,10 +466,11 @@ public class ORCFileArrowConverter implements AutoCloseable {
                 for (int i = 0; i < len; i++) {
                     int s = srcFrom + i;
                     // bcv.vector[i]==null 出现在「ORC 结构列某行为 NULL」时：该行子列无缓冲，
-                    // 但子列的 isNull 不一定被置位 —— 直接 new String(null) 会 NPE，按 NULL 处理。
+                    // 但子列的 isNull 不一定被置位 —— 直接取 bytes 会 NPE，按 NULL 处理。
                     if ((!noNulls && bcv.isNull[s]) || bcv.vector[s] == null) setNullValue(v, dstFrom + i);
-                    else v.setSafe(dstFrom + i, new Text(
-                            new String(bcv.vector[s], bcv.start[s], bcv.length[s], StandardCharsets.UTF_8)));
+                    // ★直接写 ORC 字节区间：不走 new String + new Text 的堆内双拷贝。
+                    //   宽 JSON / 长文本下每格两次堆分配正是 Worker 堆 OOM 的主要来源。
+                    else v.setSafe(dstFrom + i, bcv.vector[s], bcv.start[s], bcv.length[s]);
                 }
             } else {
                 // 文本模式（nested.mode=text）或 uniontype：复合值渲染成 JSON 风格文本。
@@ -687,6 +752,10 @@ public class ORCFileArrowConverter implements AutoCloseable {
 
     public Schema getArrowSchema() { return arrowSchema; }
     public int getBatchSize() { return batchSize; }
+    /** 单页字节软上界（见 {@link #DEFAULT_MAX_BATCH_BYTES}）。 */
+    public long getMaxBatchBytes() { return maxBatchBytes; }
+    /** 下一次建 ORC 行批会用的行数（自适应，供探针断言）。 */
+    public int getNextBatchRows() { return Math.max(1, Math.min(batchSize, nextBatchRows)); }
 
     @Override
     public void close() throws IOException {

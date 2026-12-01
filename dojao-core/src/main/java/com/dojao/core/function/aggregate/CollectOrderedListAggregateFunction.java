@@ -23,7 +23,7 @@ import java.util.List;
  * @author jiaxin
  * @date 2026/11/20
  */
-public class CollectOrderedListAggregateFunction
+public record CollectOrderedListAggregateFunction(boolean descending)
         implements AggregateFunction<CollectOrderedListAggregateFunction.OrderedState> {
 
     public static final CollectOrderedListAggregateFunction ASCENDING =
@@ -31,24 +31,24 @@ public class CollectOrderedListAggregateFunction
     public static final CollectOrderedListAggregateFunction DESCENDING =
             new CollectOrderedListAggregateFunction(true);
 
-    private final boolean descending;
-
-    public CollectOrderedListAggregateFunction(boolean descending) {
-        this.descending = descending;
-    }
-
-    public boolean descending() {
-        return descending;
-    }
-
-    /** 状态：{@code values[i]} 与 {@code orderKeys[i]} 按下标对齐，evaluate 时按排序键重排。 */
+    /**
+     * 状态：{@code values[i]} 与 {@code orderKeys[i]} 按下标对齐，evaluate 时按排序键重排。
+     */
     public static final class OrderedState {
         final ArrayList<Object> values = new ArrayList<>();
         final ArrayList<Object> orderKeys = new ArrayList<>();
 
-        public int size() { return values.size(); }
-        public List<Object> values() { return values; }
-        public List<Object> orderKeys() { return orderKeys; }
+        public int size() {
+            return values.size();
+        }
+
+        public List<Object> values() {
+            return values;
+        }
+
+        public List<Object> orderKeys() {
+            return orderKeys;
+        }
     }
 
     @Override
@@ -151,7 +151,9 @@ public class CollectOrderedListAggregateFunction
         return BigDecimal.valueOf(n.longValue());
     }
 
-    /** 稳定归并排序（同键保持出现顺序），避免 Integer 装箱的额外堆开销。 */
+    /**
+     * 稳定归并排序（同键保持出现顺序），避免 Integer 装箱的额外堆开销。
+     */
     private static void sortIndices(int[] a, List<Object> keys, boolean descending) {
         int[] tmp = new int[a.length];
         mergeSort(a, tmp, 0, a.length, keys, descending);

@@ -227,6 +227,10 @@ public final class QueryManager {
         if (node == null) return;
         out.add(node);
         for (PhysicalNode child : node.children()) {
+            // 写节点 DistributedWrite[X] 的 child 就是同一个算子实例（见 Planner.buildInsert：
+            // new PhysicalNode(..., dist, ..., innerRoot)）。若也收进来，DAG 会把同一个算子渲染
+            // 两次（两个 Window 框、同一份溢写数），与 EXPLAIN 的「跳过同算子子节点」口径不一致。
+            if (child.operator() == node.operator()) continue;
             collect(out, child);
         }
     }

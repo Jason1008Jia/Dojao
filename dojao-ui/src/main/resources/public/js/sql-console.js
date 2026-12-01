@@ -385,13 +385,27 @@ function loadConsolesFromStorage() {
 }
 
 /** 防抖落库：连续键入只写最后一次；页面卸载前强制冲刷（见 bindConsolePersistFlush）。 */
+// ★别在打字时做重活：一次落库要 JSON.stringify **全部**控制台的正文，几百行 × 多标签时可能几 MB。
+//   250ms 的防抖等于「每停顿 1/4 秒序列化一次」，长 SQL 下会周期性掉帧。改为 800ms + 空闲回调，
+//   并把「有没有变」记成脏标记：没改动（切标签 / 只点了一下）就不重复序列化。
+var _consolesDirty = false;
+
 function persistConsoles() {
+    _consolesDirty = true;
     if (_consolePersistTimer) clearTimeout(_consolePersistTimer);
-    _consolePersistTimer = setTimeout(writeConsolesNow, 250);
+    _consolePersistTimer = setTimeout(function () {
+        _consolePersistTimer = null;
+        if (window.requestIdleCallback) {
+            window.requestIdleCallback(writeConsolesNow, { timeout: 2000 });
+        } else {
+            writeConsolesNow();
+        }
+    }, 800);
 }
 
 function writeConsolesNow() {
     _consolePersistTimer = null;
+    if (!_consolesDirty) return;
     try {
         window.localStorage.setItem(SQL_CONSOLES_KEY, JSON.stringify({
             active: activeConsoleId,
@@ -403,6 +417,7 @@ function writeConsolesNow() {
                 };
             })
         }));
+        _consolesDirty = false;   // 写成功才清脏标记：配额满/隐私模式下保持脏，下次还能重试
     } catch (e) { /* 隐私模式 / 配额满：静默退化成「不记忆」 */ }
 }
 

@@ -464,24 +464,63 @@ public final class Planner {
         }
         List<String> outCols = new ArrayList<>(root.outputColumns());
         Set<String> computed = new LinkedHashSet<>();
+        // 表达式文本归一化为物理列名（Worker 侧按名精确取列）
+        List<ScalarProjectOperator.Projection> exprs = new ArrayList<>(ok.synthetic().size());
         for (ScalarProjectOperator.Projection p : ok.synthetic()) {
             outCols.add(p.outputName());
             computed.add(p.outputName());
+            exprs.add(new ScalarProjectOperator.Projection(
+                    canonicalizeOrRaw(p.exprText(), root.outputColumns()), p.outputName()));
         }
         ScalarProjectOperator sp = new ScalarProjectOperator(
-                root.operator(), outCols, computed, ok.synthetic());
+                root.operator(), outCols, computed, exprs);
         String desc = ok.synthetic().stream()
                 .map(p -> p.exprText() + " -> " + p.outputName())
                 .collect(java.util.stream.Collectors.joining(", "));
         return new PhysicalNode("ScalarProject[" + desc + "]", sp, outCols, root);
     }
 
-    /** 大小写不敏感匹配输出列名，返回输出侧的规范名（与 Arrow schema 字段名精确一致）。 */
-    private static String indexOfOutputColumn(List<String> outputColumns, String bare) {
-        for (String c : outputColumns) {
-            if (c.equalsIgnoreCase(bare)) return c;
+    /** 表达式的分析层列绑定（单列引用且绑定唯一时返回物理列名，否则 null）。 */
+    private static String boundColumnName(Expression expr) {
+        if (expr instanceof Expression.ColumnRef c) {
+            return c.columnName();
+        }
+        if (expr instanceof Expression.OpaqueExpr o && o.resolvedColumns().size() == 1) {
+            return o.resolvedColumns().get(0).columnName();
         }
         return null;
+    }
+
+    /**
+     * 大小写不敏感匹配输出列名，返回输出侧的规范名（与 Arrow schema 字段名精确一致）。
+     *
+     * <p>精确命中优先（同存 {@code id}/{@code ID} 时各归各位）；仅当精确零命中才走 CI，
+     * 且 CI 命中多个<b>不同</b>条目（如同时存在 {@code Id} 与 {@code ID} 而请求 {@code id}）
+     * 视为歧义返回 null —— 绝不猜。</p>
+     */
+    private static String indexOfOutputColumn(List<String> outputColumns, String bare) {
+        if (bare == null) return null;
+        for (String c : outputColumns) {
+            if (c.equals(bare)) return c;
+        }
+        String found = null;
+        for (String c : outputColumns) {
+            if (c.equalsIgnoreCase(bare)) {
+                if (found != null && !found.equals(c)) return null;
+                found = c;
+            }
+        }
+        return found;
+    }
+
+    /**
+     * 把名字按上游输出列的规范大小写登记进需求集合（{@link #indexOfOutputColumn} 语义：
+     * 精确优先、唯一 CI 命中；歧义 / 不存在则不登记）。用于列裁剪等「先收集需求、再按输出
+     * 列名精确比对」的场景 —— 直接登记用户原始大小写会让比对全部落空（列被裁成 0 列）。
+     */
+    private static void addCanonicalColumn(Set<String> needed, PhysicalNode upstream, String name) {
+        String canonical = indexOfOutputColumn(upstream.outputColumns(), name);
+        if (canonical != null) needed.add(canonical);
     }
 
     private static boolean isIntegerLiteral(String text) {
@@ -2788,9 +2827,10 @@ public final class Planner {
         List<String> out = new ArrayList<>(upstream.outputColumns());
         out.add(element);
         if (ordinality != null) out.add(ordinality);
+        String exprText = canonicalizeOrRaw(un.expression().text(), upstream.outputColumns());
         UnnestOperator op = new UnnestOperator(upstream.operator(),
-                un.expression().text(), element, ordinality);
-        return new PhysicalNode("Unnest[" + un.expression().text() + "]", op, out, upstream);
+                exprText, element, ordinality);
+        return new PhysicalNode("Unnest[" + exprText + "]", op, out, upstream);
     }
 
     // ==================== 表扫描 ====================
@@ -2880,10 +2920,19 @@ public final class Planner {
         //   连接器不兑现 → 不下推，改由引擎在本节点（与数据同进程）包 Filter 执行，结果同样正确。
         // 标量函数谓词（数据库不认识 Dojao 注册函数如 cosine_similarity）永远只能本地过滤。
         List<String> localParts = new ArrayList<>(2);
+        // 谓词文本按物理列名归一化大小写（分析层已 CI 解析）：连接器下推（ClickHouse 列名区分大小写）
+        // 与引擎侧 FilterOperator（按名精确匹配）都要求与页列名一致。
+        String relFilterText = !rel.filter().isPresent()
+                ? null
+                : canonicalizeOrRaw(SqlTextUtil.stripQualifiers(rel.filter().get().text()),
+                        rel.columns());
+        String extraText = !extraPredicate.isPresent()
+                ? null
+                : canonicalizeOrRaw(extraPredicate.get(), rel.columns());
         if (pushdownCapable(conns.get(0))) {
-            rel.filter().ifPresent(f -> scan.pushdown(SqlTextUtil.stripQualifiers(f.text())));
-            if (extraPredicate.isPresent()) {
-                ScanPredicate sp = splitScanPredicate(extraPredicate.get(), conns.get(0));
+            if (relFilterText != null) scan.pushdown(relFilterText);
+            if (extraText != null) {
+                ScanPredicate sp = splitScanPredicate(extraText, conns.get(0));
                 if (sp.pushdown() != null) {
                     scan.pushdown(sp.pushdown());
                 }
@@ -2892,8 +2941,8 @@ public final class Planner {
                 }
             }
         } else {
-            rel.filter().ifPresent(f -> localParts.add(SqlTextUtil.stripQualifiers(f.text())));
-            extraPredicate.ifPresent(localParts::add);
+            if (relFilterText != null) localParts.add(relFilterText);
+            if (extraText != null) localParts.add(extraText);
         }
         String residualFilter = localParts.isEmpty() ? null : String.join(" AND ", localParts);
         // 估算行数（EXPLAIN 用）：连接器元数据 rowCount × 谓词过滤比例；探不到 → UNKNOWN（不显示）
@@ -2975,8 +3024,6 @@ public final class Planner {
         } catch (RuntimeException e) {
             return null;
         }
-        Set<String> partSet = new HashSet<>(partCols);
-
         // SELECT 项：每一项都必须能由「每分区一行」精确算出（否则回退，绝不部分下推）
         for (LogicalPlan.SelectItem item : select.selectItems()) {
             Optional<SqlTextUtil.AggInfo> info = SqlTextUtil.parseAggregate(item.expression().text());
@@ -2998,7 +3045,7 @@ public final class Planner {
             // MIN/MAX(DISTINCT 分区列) 与不带 DISTINCT 等价，照常接受。
             if ("COUNT".equals(fn) && !distinct) return null;
             if (!SqlTextUtil.isColumnRef(arg)) return null;
-            if (!partSet.contains(SqlTextUtil.stripQualifier(arg))) return null;
+            if (!containsIgnoreCase(partCols, SqlTextUtil.stripQualifier(arg))) return null;
         }
 
         // WHERE：每个合取项都必须能被 FilterOperator 编译、且只引用分区列 —— 同一分区内所有行
@@ -3012,10 +3059,11 @@ public final class Planner {
                 List<String> refs = FilterOperator.referencedColumnsOf(leaf);
                 if (refs.isEmpty()) return null;
                 for (String r : refs) {
-                    if (!partSet.contains(SqlTextUtil.stripQualifier(r))) return null;
+                    if (!containsIgnoreCase(partCols, SqlTextUtil.stripQualifier(r))) return null;
                 }
             }
-            whereText = cond;
+            // 分区列按物理列名归一（连接器按名精确匹配做分区裁剪）
+            whereText = canonicalizeOrRaw(cond, partCols);
         }
 
         ReadRequest request = ReadRequest.of(rel.catalog(), rel.schema(), rel.table())
@@ -3104,8 +3152,19 @@ public final class Planner {
 
         /** true = 投影型派生源（无聚合，逐行表达式投影 或 A2 多层投影阶段链）。 */
         boolean isProjection() {
-            return (projections != null && !projections.isEmpty())
-                    || (projectionStages != null && !projectionStages.isEmpty());
+            if ((projections != null && !projections.isEmpty())
+                    || (projectionStages != null && !projectionStages.isEmpty())) {
+                return true;
+            }
+            // 纯裸列投影：逐行表达式一个都没有（如 `SELECT ID AS id` 这类大小写别名被折叠回物理
+            // 列名后 projections 为空），但无聚合 / 分组键 / 窗口 / CASE 派生列 —— 本质仍是
+            // 「扫基表 → 按 join 键分区直送」的投影型派生源。不认会掉进聚合通道：0 聚合 0 分组键
+            // ⇒ 产出 0 列页，下游 HashPartition 报「哈希分布键列 "id" 不在输入页中（实到列：[]）」。
+            return window == null
+                    && (innerKeys == null || innerKeys.isEmpty())
+                    && (aggregations == null || aggregations.isEmpty())
+                    && (caseProjections == null || caseProjections.isEmpty())
+                    && !isTwoLevel();
         }
 
         /** true = 窗口型派生源（无聚合，单窗口组窗口函数）。 */
@@ -3238,7 +3297,9 @@ public final class Planner {
         if (rel.filter().isEmpty()) {
             return null;
         }
-        return SqlTextUtil.stripQualifiers(rel.filter().get().text());
+        // 大小写归一见 buildScan 同口径：估算 / 分区裁剪 / 引擎过滤都消费这段文本
+        return canonicalizeOrRaw(SqlTextUtil.stripQualifiers(rel.filter().get().text()),
+                rel.columns());
     }
 
     /**
@@ -3302,8 +3363,10 @@ public final class Planner {
         // ★ 分布式路径绝不在此处再包一层 Master 侧 Filter：那等于把整表拉回 Master 过滤（派发扫描
         //   的意义全丢 —— 大表直接打爆 Master 堆，曾实测 ~880MB 触发 OutOfMemoryError），而且
         //   extractBaseTable 遇 FilterOperator 即返回 null → 分布式聚合/窗口全部不成立。
-        rel.filter().ifPresent(f -> scan.pushdown(SqlTextUtil.stripQualifiers(f.text())));
-        extraPredicate.ifPresent(scan::pushdown);
+        // 谓词文本按物理列名归一化大小写（分析层已 CI 解析；连接器/Worker 侧过滤按名精确匹配）
+        rel.filter().ifPresent(f -> scan.pushdown(
+                canonicalizeOrRaw(SqlTextUtil.stripQualifiers(f.text()), rel.columns())));
+        extraPredicate.ifPresent(t -> scan.pushdown(canonicalizeOrRaw(t, rel.columns())));
         if (SqlTextUtil.requiresEngineFilter(scan.predicates(), probeConn)) {
             // 扫描之上将由 Worker 就地挂引擎侧过滤（会减行）→ 截断下推的前缀不再等于「结果前缀」，
             // 撤销它（早停交给顶层 LimitOperator）。见 scanRowsAreOneToOne 同一不变量的另一侧。
@@ -3417,9 +3480,14 @@ public final class Planner {
         base.filter().ifPresent(f -> parts.add("(" + f.text() + ")"));
         s.where().ifPresent(w -> parts.add("(" + w.text() + ")"));
         rel.filter().ifPresent(f -> parts.add("(" + f.text() + ")"));
+        // 谓词文本按基表物理列名归一大小写：展平后下游 buildScan 按「派生关系收窄后的声明列」
+        // 归一 —— 外层未引用的过滤列（如 select a.id 时派生声明列只剩 ID）映射不到 CUST_ID，
+        // 谓词会以用户原始大小写下发连接器（ClickHouse 列名区分大小写 → 静默 0 行）。
+        // 合并各段的引用列都来自内层查询/派生列，均在基表声明列里 → 用 base.columns() 归一。
         Optional<Expression> merged = parts.isEmpty()
                 ? Optional.empty()
-                : Optional.of(new Expression.OpaqueExpr(String.join(" AND ", parts)));
+                : Optional.of(new Expression.OpaqueExpr(
+                        canonicalizeOrRaw(String.join(" AND ", parts), base.columns())));
         return new LogicalPlan.ResolvedRelation(base.catalog(), base.schema(), base.table(),
                 rel.alias(), rel.columns(), merged, Optional.empty());
     }
@@ -4348,7 +4416,9 @@ public final class Planner {
             baseRel = flattened;
         }
 
-        // 分组键（裸列，groupBy 顺序去重）—— 与 buildAggregation 同一解析
+        // 分组键（裸列，groupBy 顺序去重）—— 与 buildAggregation 同一解析。
+        // 键名归一为派生基表的<b>物理列名</b>：Worker 侧聚合按名精确解析输入页（大小写敏感源表），
+        // 且派生体输出列名须与分析层声明的物理名一致。
         List<String> keys = new ArrayList<>();
         for (Expression gb : inner.groupBy()) {
             String col = SqlTextUtil.stripQualifier(gb.text().trim());
@@ -4356,8 +4426,9 @@ public final class Planner {
                     || !containsIgnoreCase(baseRel.columns(), col)) {
                 return null;   // GROUP BY 表达式 / 未知列 → 后置
             }
-            if (!containsIgnoreCase(keys, col)) {
-                keys.add(col);
+            String canonical = canonicalKeyColumn(col, baseRel.columns());
+            if (!containsIgnoreCase(keys, canonical)) {
+                keys.add(canonical);
             }
         }
         if (keys.isEmpty() && !inner.groupBy().isEmpty()) {
@@ -4404,7 +4475,8 @@ public final class Planner {
                         if (!containsIgnoreCase(baseRel.columns(), candidate)) {
                             return null;   // 裸列不在派生基表 → 后置
                         }
-                        inputCol = candidate;
+                        // 聚合输入列归一物理名：Worker 侧按名精确解析扫描页 / 扫描请求列表
+                        inputCol = canonicalKeyColumn(candidate, baseRel.columns());
                         if (!containsIgnoreCase(needed, inputCol)) {
                             needed.add(inputCol);
                         }
@@ -4474,7 +4546,8 @@ public final class Planner {
         inner.where().ifPresent(e -> whereParts.add(SqlTextUtil.stripQualifiers(e.text())));
         baseRel.filter().ifPresent(e -> whereParts.add(SqlTextUtil.stripQualifiers(e.text())));
         if (!whereParts.isEmpty()) {
-            String merged = String.join(" AND ", whereParts);
+            // 谓词文本按派生基表的物理列名归一大小写（下推进连接器 WHERE 后由数据源按名精确匹配）
+            String merged = canonicalizeOrRaw(String.join(" AND ", whereParts), baseRel.columns());
             // 谓词整体下发给<b>数据所在地</b>的扫描节点，由它按连接器能力自行拆解
             // （{@code ConnectorScanOperator.openWithEngineFilter}）：兑现下推的连接器拿走自己认识的
             // 合取项，引擎注册函数谓词由本节点 {@code FilterOperator} 就地求值；不兑现的连接器整串都由
@@ -4506,7 +4579,8 @@ public final class Planner {
                 }
             }
             String replaced = SqlTextUtil.replaceAggregates(inner.having().get().text(), aggMap);
-            String cond = SqlTextUtil.stripQualifiers(replaced);
+            // 过滤列是派生体输出列（分组键物理名 + 聚合别名）→ 按该列集归一大小写
+            String cond = canonicalizeOrRaw(SqlTextUtil.stripQualifiers(replaced), streamCols);
             // ★必须用 filterableOnColumns 把关（与「挂在派生关系上的谓词」同一道闸门）：它要求每个合取项
             // 都能被 FilterOperator 编译出真实列引用。无别名的聚合输出列名是归一化文本（count(*) /
             // sum(rating)）—— FilterOperator 认不出（不是裸标识符、也不是已注册标量函数）⇒ 落
@@ -4526,7 +4600,8 @@ public final class Planner {
             postConds.add("(" + havingFilter + ")");
         }
         if (derivedRel.filter().isPresent()) {
-            String cond = SqlTextUtil.stripQualifiers(derivedRel.filter().get().text());
+            String cond = canonicalizeOrRaw(
+                    SqlTextUtil.stripQualifiers(derivedRel.filter().get().text()), streamCols);
             if (!filterableOnColumns(cond, streamCols)) {
                 return null;
             }
@@ -4579,8 +4654,9 @@ public final class Planner {
                     || !containsIgnoreCase(innerPlan.outputColumns(), col)) {
                 return null;
             }
-            if (!containsIgnoreCase(outerKeys, col)) {
-                outerKeys.add(col);
+            String canonical = canonicalKeyColumn(col, innerPlan.outputColumns());
+            if (!containsIgnoreCase(outerKeys, canonical)) {
+                outerKeys.add(canonical);
             }
         }
         if (outerKeys.isEmpty() || outerKeys.size() != innerPlan.innerKeys().size()) {
@@ -4626,6 +4702,7 @@ public final class Planner {
                 if (!containsIgnoreCase(innerPlan.outputColumns(), inputCol)) {
                     return null;
                 }
+                inputCol = canonicalKeyColumn(inputCol, innerPlan.outputColumns());
             }
             AggregationSpec spec = switch (fn) {
                 case "COUNT" -> a.star()
@@ -4872,6 +4949,77 @@ public final class Planner {
     }
 
     /**
+     * 把 SQL 文本里的列标识符按物理列集归一化大小写（{@code id → ID}）：连接器下推 /
+     * {@code FilterOperator} 等按名精确匹配的通道必须先归一，否则 ClickHouse 这类列名区分大小写的
+     * 数据源会报「未知列」或按错列过滤。实现复用派生投影内联同一套重渲染机制：
+     * {@code ExprParser.parse → substituteColumns → ExprPrinter.print}。
+     * 规则：精确命中 → 原样；唯一大小写不敏感命中 → 换成物理列名；多重命中（表内 {@code id}/{@code ID}
+     * 并存）或无命中（函数名 / 字面量 / 合成列）→ 原样。解析失败（子查询 / 不支持的语法）→ 返回
+     * {@code null}，调用方保留原文（运行时另有 {@code ExprEvaluator} / {@code FilterOperator} 的 CI 兜底）。
+     *
+     * <p><b>限定符会被折叠</b>（{@code a.id → ID}）：只可用于「已 stripQualifiers 或单关系」的调用点。</p>
+     */
+    private static String canonicalizeColumnCase(String sql, List<String> physicalCols) {
+        if (sql == null || physicalCols == null || physicalCols.isEmpty()) {
+            return sql;
+        }
+        ExprNode node = parseForInline(sql);
+        if (node == null) {
+            return null;
+        }
+        Map<String, ExprNode> remap = new HashMap<>();
+        Set<String> ambiguous = new HashSet<>();
+        for (String col : physicalCols) {
+            if (col == null) continue;
+            String lower = col.toLowerCase(Locale.ROOT);
+            ExprNode prev = remap.putIfAbsent(lower, new ExprNode.Column(col));
+            if (prev != null && !((ExprNode.Column) prev).name().equals(col)) {
+                ambiguous.add(lower);
+            }
+        }
+        ambiguous.forEach(remap::remove);
+        return ExprPrinter.print(substituteColumns(node, remap));
+    }
+
+    /** {@link #canonicalizeColumnCase} 的便利包装：解析失败 / 无需归一化时退回原文。 */
+    private static String canonicalizeOrRaw(String sql, List<String> physicalCols) {
+        if (sql == null || physicalCols == null || physicalCols.isEmpty()) {
+            return sql;
+        }
+        String canonical = canonicalizeColumnCase(sql, physicalCols);
+        return canonical != null ? canonical : sql;
+    }
+
+    /**
+     * 窗口函数定义中的列引用按物理列集归一化大小写（PARTITION BY / ORDER BY / 值参数）——
+     * {@code WindowFunctionSpec} 的输入列由 Worker 按名<b>精确</b>解析，用户小写引用大写物理列
+     * 时必须先归一，否则窗口算不出（全 NULL / 报错）。只在输入列清单已确定的调用点使用。
+     */
+    private static Expression.WindowFunction canonicalizeWindowFunction(
+            Expression.WindowFunction wf, List<String> physicalCols) {
+        if (wf == null || physicalCols == null || physicalCols.isEmpty()) {
+            return wf;
+        }
+        List<String> partitionBy = new ArrayList<>(wf.partitionBy().size());
+        for (String p : wf.partitionBy()) {
+            partitionBy.add(canonicalizeOrRaw(p, physicalCols));
+        }
+        List<String> orderBy = new ArrayList<>(wf.orderBy().size());
+        for (String o : wf.orderBy()) {
+            SqlTextUtil.OrderKey ok = SqlTextUtil.parseOrderKey(SqlTextUtil.stripQualifiers(o));
+            String canon = canonicalizeOrRaw(ok.column(), physicalCols);
+            orderBy.add(ok.ascending() ? canon : canon + " DESC");
+        }
+        List<String> args = new ArrayList<>(wf.args().size());
+        for (String a : wf.args()) {
+            String t = a.trim();
+            args.add("*".equals(t) ? a : canonicalizeOrRaw(t, physicalCols));
+        }
+        return new Expression.WindowFunction(wf.functionName(), args, partitionBy, orderBy,
+                wf.windowFrame(), wf.resolvedColumns());
+    }
+
+    /**
      * 解析<b>投影型</b>派生表 —— {@code (SELECT 裸列…, 表达式 AS 别名… FROM 单裸基表 WHERE p)}：无分组、
      * 无聚合，仅逐行物化表达式派生列。语义等价于「基表扫描 + 投影 + 过滤」，但派生列在 Worker
      * <b>Producer 侧、哈希分区之前</b>物化（{@code ExpressionProjectOperator}），随后按该层 join 键
@@ -5023,8 +5171,12 @@ public final class Planner {
                             + "（基表列数=" + baseCols.size() + "）");
                 }
                 String canonical = baseCols.get(ci);
+                // 别名比较用<b>精确</b>大小写：`ID AS id` 是 case-only 别名，也必须落成真实改名，
+                // 让派生输出列名 = SQL 声明名（分析层声明的正是 `id`）。折叠回物理 `ID` 会让
+                // 派生列与另一侧同名物理列（右表 `ID`）在页内精确同名 —— `SELECT b.*` 按名展开
+                // 把两份都算进去（多出一列），运行期按名解析也会取错份。
                 boolean renamed = item.alias().isPresent()
-                        && !item.alias().get().equalsIgnoreCase(canonical);
+                        && !item.alias().get().equals(canonical);
                 String outName = renamed ? item.alias().get() : canonical;
                 if (!wanted.isEmpty() && !wanted.contains(outName.toLowerCase(Locale.ROOT))) {
                     continue;   // 外层未引用的派生列 → 跳过（不读该列）
@@ -5096,14 +5248,18 @@ public final class Planner {
                     needed.add(canonical);
                 }
             }
-            projections.add(new StageScheduler.DerivedProjection(outName, text, field));
+            // 派生列表达式在 Worker 扫描页上按名精确求值 → 按基表物理列名归一大小写
+            projections.add(new StageScheduler.DerivedProjection(
+                    outName, canonicalizeOrRaw(text, baseCols), field));
             outputColumns.add(outName);
         }
-        // 派生别名与基表列同名（`SELECT f(x) AS x FROM t`，而 t 也有 x）：派生列是<b>追加</b>物化的，
-        // 页内出现两份同名 x，按名裁回声明列（ProjectOperator）只能取首个 ⇒ 会取到错误的基表列。
-        // 放弃下沉回退单机（本地走显式 Project，不受影响）。
+        // 派生别名与基表列<b>精确</b>同名（`SELECT f(x) AS x FROM t`，而 t 也有 x）：派生列是
+        // <b>追加</b>物化的，页内出现两份同名 x，按名裁回声明列（ProjectOperator）只能取首个 ⇒
+        // 会取到错误的基表列。放弃下沉回退单机（本地走显式 Project，不受影响）。
+        // case-only 别名（`ID AS id`）精确名不同（页内 `ID` / `id` 两份，各按精确名可解析），
+        // 按声明输出列裁回取的正是追加的那份 ⇒ 允许下沉（不在此拒绝）。
         for (StageScheduler.DerivedProjection p : projections) {
-            if (containsIgnoreCase(baseCols, p.column())) {
+            if (baseCols.contains(p.column())) {
                 return rejectProjection(derivedRel, "派生列名与基表列重名: " + p.column());
             }
         }
@@ -5151,12 +5307,20 @@ public final class Planner {
                         needed.add(c);   // 谓词引用的基表裸列未投影 → 补进扫描（过滤先于投影后求值）
                     }
                 }
-                postFilter = derivedFilter;
+                // 过滤在「扫描页 + 追加派生列」上按名精确求值 → 按页内列名归一大小写
+                List<String> pageCols = new ArrayList<>(outputColumns);
+                for (String c : needed) {
+                    if (!containsIgnoreCase(pageCols, c)) {
+                        pageCols.add(c);
+                    }
+                }
+                postFilter = canonicalizeOrRaw(derivedFilter, pageCols);
             }
         }
 
         // 派生内层 WHERE（inner.where + 优化器可能挂到基表的 filter）合并为单一谓词，整体下发扫描节点；
-        // 引擎真正求值的那部分谓词列必须一并投影（投影先于过滤）。
+        // 引擎真正求值的那部分谓词列必须一并投影（投影先于过滤）。文本按物理列名归一大小写
+        // （下推进连接器 WHERE 后由数据源按名精确匹配）。
         String innerFilter = null;
         List<String> whereParts = new ArrayList<>(3);
         inner.where().ifPresent(e -> whereParts.add(SqlTextUtil.stripQualifiers(e.text())));
@@ -5165,7 +5329,7 @@ public final class Planner {
             whereParts.add(derivedFilter);   // 外层 WHERE 下推到派生关系、且只引用基表裸列
         }
         if (!whereParts.isEmpty()) {
-            String merged = String.join(" AND ", whereParts);
+            String merged = canonicalizeOrRaw(String.join(" AND ", whereParts), baseCols);
             innerFilter = merged;
             String enginePart = pushdownCapable(probe)
                     ? splitScanPredicate(merged, probe).residual()
@@ -5305,10 +5469,13 @@ public final class Planner {
             return null;
         }
         // 单窗口组：所有窗口函数必须相同的 PARTITION BY + ORDER BY（与 tryBuildDistributedWindow 同判据）
-        Expression.WindowFunction first = (Expression.WindowFunction) windowItems.get(0).expression();
+        // 键按派生基表的物理列名归一大小写后再比较（不同大小写写法视为同一组）。
+        Expression.WindowFunction first = canonicalizeWindowFunction(
+                (Expression.WindowFunction) windowItems.get(0).expression(), baseRel.columns());
         String groupKey = first.partitionBy() + "§" + first.orderBy();
         for (LogicalPlan.SelectItem item : windowItems) {
-            Expression.WindowFunction wf = (Expression.WindowFunction) item.expression();
+            Expression.WindowFunction wf = canonicalizeWindowFunction(
+                    (Expression.WindowFunction) item.expression(), baseRel.columns());
             if (!(wf.partitionBy() + "§" + wf.orderBy()).equals(groupKey)) {
                 return null;   // 多窗口组 → 分区键不同，单次哈希分区表达不了 → 回退单机
             }
@@ -5361,7 +5528,8 @@ public final class Planner {
             if (!item.windowCalls().isEmpty()) {
                 return null;   // 窗口嵌在表达式里 → 派生窗口下沉只支持整项窗口，回退单机
             }
-            if (item.expression() instanceof Expression.WindowFunction wf) {
+            if (item.expression() instanceof Expression.WindowFunction rawWf) {
+                Expression.WindowFunction wf = canonicalizeWindowFunction(rawWf, baseRel.columns());
                 String out = windowOutputName(item, wf);
                 if (narrowWin && !wanted.contains(out.toLowerCase(Locale.ROOT))) {
                     continue;   // 外层未引用的窗口列 → 跳过（不建窗口规格）
@@ -5420,13 +5588,14 @@ public final class Planner {
         }
 
         // 派生内层 WHERE（inner.where + 优化器可能挂到基表的 filter）合并为单一谓词，整体下发扫描节点；
-        // 引擎真正求值的那部分谓词列必须一并投影（投影先于过滤）。
+        // 引擎真正求值的那部分谓词列必须一并投影（投影先于过滤）。文本按物理列名归一大小写
+        // （下推进连接器 WHERE 后由数据源按名精确匹配）。
         String innerFilter = null;
         List<String> whereParts = new ArrayList<>(2);
         inner.where().ifPresent(e -> whereParts.add(SqlTextUtil.stripQualifiers(e.text())));
         baseRel.filter().ifPresent(e -> whereParts.add(SqlTextUtil.stripQualifiers(e.text())));
         if (!whereParts.isEmpty()) {
-            String merged = String.join(" AND ", whereParts);
+            String merged = canonicalizeOrRaw(String.join(" AND ", whereParts), baseRel.columns());
             innerFilter = merged;
             String enginePart = pushdownCapable(probe)
                     ? splitScanPredicate(merged, probe).residual()
@@ -5695,8 +5864,10 @@ public final class Planner {
 
         // 1) 需求列走查（自外向內）：每层输出页上「被上层引用」的列 → 该层输入的来源列
         Set<String> needOut = new HashSet<>(lowerSet(derivedRel.columns()));
+        // 派生关系谓词引用的是派生体对外列名，按声明列归一大小写（运行期按名精确过滤）
         String outerFilter = derivedRel.filter().isPresent()
-                ? SqlTextUtil.stripQualifiers(derivedRel.filter().get().text()) : null;
+                ? canonicalizeOrRaw(SqlTextUtil.stripQualifiers(derivedRel.filter().get().text()),
+                        derivedRel.columns()) : null;
         if (outerFilter != null) {
             Set<String> parsed = predicateColumns(outerFilter);
             if (parsed == null) {
@@ -5788,11 +5959,13 @@ public final class Planner {
         }
 
         // 2) 扫描请求（最内层 WHERE + 基表谓词并入，连接器可做分区裁剪 / 引擎 Filter 兜底）
+        // 谓词文本按基表物理列名归一大小写（下推进连接器 WHERE 后由数据源按名精确匹配）。
         List<String> whereParts = new ArrayList<>(2);
         ChainLayer innermost = layers.get(layers.size() - 1);
         innermost.body().where().ifPresent(e -> whereParts.add(SqlTextUtil.stripQualifiers(e.text())));
         innermost.input().filter().ifPresent(e -> whereParts.add(SqlTextUtil.stripQualifiers(e.text())));
-        String innerFilter = whereParts.isEmpty() ? null : String.join(" AND ", whereParts);
+        String innerFilter = whereParts.isEmpty() ? null
+                : canonicalizeOrRaw(String.join(" AND ", whereParts), baseCols);
         ReadRequest innerRequest = probe.pruneColumns(
                 ReadRequest.of(baseRel.catalog(), baseRel.schema(), baseRel.table()), needed);
         innerRequest = (innerFilter == null || innerFilter.isBlank())
@@ -5814,7 +5987,7 @@ public final class Planner {
         for (int j = layers.size() - 1; j >= 0; j--) {
             ChainLayer layer = layers.get(j);
             boolean isWindowLayer = j == windowIdx;
-            String filter = chainStageFilter(layer, j == layers.size() - 1);
+            String filter = chainStageFilter(layer, j == layers.size() - 1, layer.input().columns());
             if (filter != null) {
                 Set<String> refs = predicateColumns(filter);
                 if (refs == null) {
@@ -5893,14 +6066,16 @@ public final class Planner {
     }
 
     /** 本层「屏障前 / 本层前置」过滤：最内层并入扫描请求（此处返回 null），其余层 = WHERE + 输入关系谓词。 */
-    private static String chainStageFilter(ChainLayer layer, boolean innermost) {
+    private static String chainStageFilter(ChainLayer layer, boolean innermost, List<String> inputCols) {
         if (innermost) {
             return null;
         }
         List<String> parts = new ArrayList<>(2);
-        layer.body().where().ifPresent(e -> parts.add("(" + SqlTextUtil.stripQualifiers(e.text()) + ")"));
+        layer.body().where().ifPresent(e -> parts.add("(" + canonicalizeOrRaw(
+                SqlTextUtil.stripQualifiers(e.text()), inputCols) + ")"));
         if (layer.input().subquery().isPresent() && layer.input().filter().isPresent()) {
-            parts.add("(" + SqlTextUtil.stripQualifiers(layer.input().filter().get().text()) + ")");
+            parts.add("(" + canonicalizeOrRaw(
+                    SqlTextUtil.stripQualifiers(layer.input().filter().get().text()), inputCols) + ")");
         }
         return parts.isEmpty() ? null : String.join(" AND ", parts);
     }
@@ -5913,6 +6088,13 @@ public final class Planner {
                                                           Map<String, Field> page) {
         List<GroupKeyExpression> exprs = new ArrayList<>();
         List<Field> fields = new ArrayList<>();
+        // 阶段表达式在 Worker 输入页上按名精确求值 → 按页内物理列名归一大小写
+        List<String> pageCols = new ArrayList<>(page.size());
+        for (Field f : page.values()) {
+            if (f != null && f.getName() != null && !pageCols.contains(f.getName())) {
+                pageCols.add(f.getName());
+            }
+        }
         for (ChainLayerItem it : layer.items()) {
             if (!neededFromLayer.isEmpty()
                     && !neededFromLayer.contains(it.outName().toLowerCase(Locale.ROOT))) {
@@ -5945,7 +6127,7 @@ public final class Planner {
                     return null;   // 类型不可静态推断
                 }
             }
-            exprs.add(new GroupKeyExpression(it.outName(), it.exprText()));
+            exprs.add(new GroupKeyExpression(it.outName(), canonicalizeOrRaw(it.exprText(), pageCols)));
             fields.add(f);
         }
         return new FragmentSpec.ProjectionStage(exprs, null, fields);
@@ -5965,10 +6147,12 @@ public final class Planner {
     /** 窗口屏障规格：单组窗口函数（同 PARTITION BY / ORDER BY）+ 分区 / 排序 / 输入列。 */
     private ChainWindow buildChainWindow(ChainLayer layer) {
         List<ChainLayerItem> windows = layer.windows();
-        Expression.WindowFunction first = windows.get(0).window();
+        // 窗口键 / 值参数按本层输入页的物理列名归一大小写（Worker 侧按名精确解析）
+        List<String> inputCols = layer.input().columns();
+        Expression.WindowFunction first = canonicalizeWindowFunction(windows.get(0).window(), inputCols);
         String groupKey = first.partitionBy() + "§" + first.orderBy();
         for (ChainLayerItem it : windows) {
-            Expression.WindowFunction wf = it.window();
+            Expression.WindowFunction wf = canonicalizeWindowFunction(it.window(), inputCols);
             if (!(wf.partitionBy() + "§" + wf.orderBy()).equals(groupKey)) {
                 return null;   // 多窗口组：分区键不同，单次哈希分区表达不了
             }
@@ -6001,7 +6185,7 @@ public final class Planner {
         for (ChainLayerItem it : windows) {
             WindowFunctionSpec spec;
             try {
-                spec = toWindowSpec(it.window(), it.outName());
+                spec = toWindowSpec(canonicalizeWindowFunction(it.window(), inputCols), it.outName());
             } catch (RuntimeException e) {
                 return null;   // 不支持的窗口函数 / 参数形态
             }
@@ -6157,7 +6341,8 @@ public final class Planner {
         if (col != null && SqlTextUtil.isSingleIdentifier(col)
                 && containsIgnoreCase(baseCols, col)
                 && !containsIgnoreCase(needed, col)) {
-            needed.add(col);
+            // 扫描请求列表 / 传输页按物理列名精确匹配 → 归一为物理列名
+            needed.add(canonicalKeyColumn(col, baseCols));
         }
     }
 
@@ -6786,8 +6971,9 @@ public final class Planner {
                 if (aRef && bRef) {
                     // 旧口径：裸列按名成员关系（两侧有同名列时 a 在左 & b 在右 也成立，
                     // 这正是 region = region 这类无限定符 ON 能解的依据，不能丢）。
-                    boolean aInLeft = leftCols.contains(aText), aInRight = rightCols.contains(aText);
-                    boolean bInLeft = leftCols.contains(bText), bInRight = rightCols.contains(bText);
+                    // 成员关系按 SQL 口径大小写不敏感（`a.id = b.ORDER_ID` 小写书写也能归侧）。
+                    boolean aInLeft = sideHasColumn(leftCols, aText), aInRight = sideHasColumn(rightCols, aText);
+                    boolean bInLeft = sideHasColumn(leftCols, bText), bInRight = sideHasColumn(rightCols, bText);
                     if (aInLeft && bInRight) {
                         addJoinKeyPair(leftKeys, rightKeys, leftComputed, rightComputed, aText, bText);
                         continue;
@@ -6829,10 +7015,77 @@ public final class Planner {
         if (leftKeys.isEmpty()) {
             throw unsupported("未找到等值 JOIN 键: " + SqlTextUtil.stripQualifiers(cond));
         }
+        // 裸列键按侧列集做 CI 归一（SQL 标识符大小写不敏感）：`(SELECT ID AS id …) a ON a.id = …`
+        // 的键文本是用户别名 `id`，而页列名沿用物理列名 `ID` —— 键名必须换成该侧页里实际存在的
+        // 列名，否则 HashPartition / HashJoin 按精确名解析直接报「键列不在输入页中」或静默分错桶。
+        for (int i = 0; i < leftKeys.size(); i++) {
+            leftKeys.set(i, canonicalKeyColumn(leftKeys.get(i), leftCols));
+        }
+        for (int i = 0; i < rightKeys.size(); i++) {
+            rightKeys.set(i, canonicalKeyColumn(rightKeys.get(i), rightCols));
+        }
+        // 表达式键 / 单侧残差文本同样归一化为该侧页里的物理列名（Worker 侧按名精确求值）
+        List<GroupKeyExpression> leftComputedMapped = canonicalizeComputedKeys(leftComputed, leftCols);
+        List<GroupKeyExpression> rightComputedMapped = canonicalizeComputedKeys(rightComputed, rightCols);
+        List<String> leftResidualMapped = canonicalizeConjuncts(leftResiduals, leftCols);
+        List<String> rightResidualMapped = canonicalizeConjuncts(rightResiduals, rightCols);
         return new JoinKeys(leftKeys, rightKeys,
-                leftResiduals.isEmpty() ? null : String.join(" AND ", leftResiduals),
-                rightResiduals.isEmpty() ? null : String.join(" AND ", rightResiduals),
-                leftComputed, rightComputed);
+                leftResidualMapped.isEmpty() ? null : String.join(" AND ", leftResidualMapped),
+                rightResidualMapped.isEmpty() ? null : String.join(" AND ", rightResidualMapped),
+                leftComputedMapped, rightComputedMapped);
+    }
+
+    /** 表达式键的定义文本归一化为该侧物理列名（合成列名不变）。 */
+    private static List<GroupKeyExpression> canonicalizeComputedKeys(List<GroupKeyExpression> computed,
+                                                                     List<String> sideCols) {
+        if (computed.isEmpty() || sideCols == null || sideCols.isEmpty()) return computed;
+        List<GroupKeyExpression> out = new ArrayList<>(computed.size());
+        for (GroupKeyExpression gk : computed) {
+            out.add(new GroupKeyExpression(gk.derivedColumn(),
+                    canonicalizeOrRaw(SqlTextUtil.stripQualifiers(gk.exprText()), sideCols)));
+        }
+        return out;
+    }
+
+    /** 残差谓词文本归一化为该侧物理列名。 */
+    private static List<String> canonicalizeConjuncts(List<String> conjuncts, List<String> sideCols) {
+        if (conjuncts.isEmpty() || sideCols == null || sideCols.isEmpty()) return conjuncts;
+        List<String> out = new ArrayList<>(conjuncts.size());
+        for (String c : conjuncts) {
+            out.add(canonicalizeOrRaw(c, sideCols));
+        }
+        return out;
+    }
+
+    /** 列名是否属于该侧（SQL 口径大小写不敏感）。 */
+    private static boolean sideHasColumn(List<String> cols, String name) {
+        if (cols == null || name == null) return false;
+        if (cols.contains(name)) return true;
+        for (String c : cols) {
+            if (c != null && c.equalsIgnoreCase(name)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * 裸列键按侧列集做大小写不敏感归一：精确命中 → 原样；唯一 CI 命中 → 换成该侧实际列名；
+     * 多重命中（同名多份，如 {@code ID}/{@code Id} 并存）或无命中 → 原样（不猜，留给下游按键解析）。
+     * 表达式合成列（{@code __jk_expr_*}）不在侧列集中，天然不受影响。
+     */
+    private static String canonicalKeyColumn(String col, List<String> sideCols) {
+        if (col == null || sideCols == null || sideCols.contains(col)) {
+            return col;
+        }
+        String found = null;
+        for (String c : sideCols) {
+            if (c != null && c.equalsIgnoreCase(col)) {
+                if (found != null) {
+                    return col;   // 歧义：多个大小写变体都能命中 → 不猜
+                }
+                found = c;
+            }
+        }
+        return found != null ? found : col;
     }
 
     /**
@@ -6913,7 +7166,7 @@ public final class Planner {
         if (qualifierSide != null) {
             List<String> sideCols = qualifierSide == 0 ? leftCols : rightCols;
             for (String col : cols) {
-                if (!sideCols.contains(col)) return null;   // 限定符与列存在性矛盾 → 判不了
+                if (!sideHasColumn(sideCols, col)) return null;   // 限定符与列存在性矛盾 → 判不了
             }
             return qualifierSide == 0 ? "L" : "R";
         }
@@ -6931,7 +7184,7 @@ public final class Planner {
                 if (!anyRight) {
                     boolean allInLeft = true;
                     for (String col : cols) {
-                        if (!leftCols.contains(col)) { allInLeft = false; break; }
+                        if (!sideHasColumn(leftCols, col)) { allInLeft = false; break; }
                     }
                     if (allInLeft) return "L";
                 }
@@ -6940,8 +7193,8 @@ public final class Planner {
         boolean allLeft = true;
         boolean allRight = true;
         for (String col : cols) {
-            boolean inLeft = leftCols.contains(col);
-            boolean inRight = rightCols.contains(col);
+            boolean inLeft = sideHasColumn(leftCols, col);
+            boolean inRight = sideHasColumn(rightCols, col);
             if (!inLeft || inRight) allLeft = false;
             if (!inRight || inLeft) allRight = false;
         }
@@ -7423,7 +7676,8 @@ public final class Planner {
      * <p>旧形态（裸列比较 / 引擎标量函数谓词）仍直接接受 —— 保留原行为，不做列存在性核对。</p>
      */
     private PhysicalNode applyFilterIfSimple(PhysicalNode upstream, String whereText, String context) {
-        String cond = SqlTextUtil.stripQualifiers(whereText);
+        String cond = canonicalizeOrRaw(SqlTextUtil.stripQualifiers(whereText),
+                upstream.outputColumns());
         if (!SqlTextUtil.isSimpleFilter(cond) && !ScalarExpr.isFunctionPredicate(cond)
                 && !filterCompilable(cond)) {
             throw unsupported(context + ": " + cond);
@@ -7687,8 +7941,12 @@ public final class Planner {
                 if (equi && ((ak == REF_INNER && bk == REF_OUTER) || (ak == REF_OUTER && bk == REF_INNER))) {
                     String innerSide = (ak == REF_INNER) ? a : b;
                     String outerSide = (ak == REF_OUTER) ? a : b;
-                    corrKeys.add(SqlTextUtil.stripQualifier(innerSide));
-                    onParts.add(outerSide + " = " + SqlTextUtil.stripQualifier(innerSide));
+                    // 相关键归一内层物理列名：它是内层派生体的 GROUP BY 键与对外列名，
+                    // 与扫描页 / 聚合分组按名精确匹配
+                    String innerKey = canonicalKeyColumn(
+                            SqlTextUtil.stripQualifier(innerSide), innerCols);
+                    corrKeys.add(innerKey);
+                    onParts.add(outerSide + " = " + innerKey);
                 } else if (pureInnerPredicate(ak, bk, aLit, bLit)) {
                     // 不引用外层列 → 纯内层谓词：`内层列 op 内层列` / `内层列 op 字面量` / 常量比较。
                     // 原来 `内层列 = 字面量`（如 `s = 'a'`）落到 else 抛「相关谓词无法识别」——
@@ -8000,7 +8258,9 @@ public final class Planner {
             String col = SqlTextUtil.stripQualifier(t);
             if (SqlTextUtil.isSingleIdentifier(col)) {
                 requireColumn(upstream, col, "GROUP BY 键");
-                if (!keys.contains(col)) keys.add(col);
+                // 分组键归一上游物理列名：聚合按名精确解析输入页 / 输出页
+                String canonical = canonicalKeyColumn(col, upstream.outputColumns());
+                if (!keys.contains(canonical)) keys.add(canonical);
                 continue;
             }
             ExprNode node = parseGroupKeyExpression(t);
@@ -8011,7 +8271,9 @@ public final class Planner {
             validateExprFunctions(node, t);
             if (!keys.contains(derived)) {
                 keys.add(derived);
-                groupKeyExpressions.add(new GroupKeyExpression(derived, t));
+                // 派生键在分区前物化（ExpressionProject，Worker 侧按名精确求值）→ 按物理列名归一
+                groupKeyExpressions.add(new GroupKeyExpression(derived,
+                        canonicalizeOrRaw(t, upstream.outputColumns())));
             }
         }
         // 多维聚合展开：__grouping_id 是分组键的一部分 —— 同一维度组合多份副本靠它区分，
@@ -9549,7 +9811,8 @@ public final class Planner {
         if (SqlTextUtil.isColumnRef(arg)) {
             String col = SqlTextUtil.stripQualifier(arg);
             requireColumn(upstream, col, fnName + " 输入列");
-            return col;
+            // 聚合输入列按上游物理列名归一（Worker 侧聚合按名精确解析输入页）
+            return canonicalKeyColumn(col, upstream.outputColumns());
         }
         String derived = "__case_" + caseProjections.size();
         caseProjections.add(parseConditionalArg(arg, derived, upstream, fnName));
@@ -9610,7 +9873,9 @@ public final class Planner {
         for (String src : new ExprEvaluator(expr).columnArgs()) {
             requireColumn(upstream, src, fnName + " 表达式列");
         }
-        return new CaseProjection(derived, List.of(), t);
+        // 派生列由 Worker 侧 CaseProjectOperator 逐行求值（按名精确解析）→ 按物理列名归一
+        return new CaseProjection(derived, List.of(),
+                canonicalizeOrRaw(t, upstream.outputColumns()));
     }
 
     /** "NULL" → null（表示 NULL 值），null / 空串原样返回，其余原样返回。 */
@@ -9665,7 +9930,16 @@ public final class Planner {
             validateCondition(br.condition(), fnName, upstream);
             validateBranchValue(br.value(), fnName, upstream);
         }
-        return new CaseProjection(derived, branches, elseVal);
+        // 分支条件 / 结果值由 Worker 侧 CaseProjectOperator 逐行求值（按名精确解析）→ 按物理列名归一
+        List<String> physical = upstream.outputColumns();
+        List<CaseProjection.CaseBranch> canonical = new ArrayList<>(branches.size());
+        for (CaseProjection.CaseBranch br : branches) {
+            canonical.add(new CaseProjection.CaseBranch(
+                    canonicalizeOrRaw(br.condition(), physical),
+                    br.value() == null ? null : canonicalizeOrRaw(br.value(), physical)));
+        }
+        return new CaseProjection(derived, canonical,
+                elseVal == null ? null : canonicalizeOrRaw(elseVal, physical));
     }
 
     /**
@@ -9856,6 +10130,8 @@ public final class Planner {
      * HAVING 跑在聚合之后，行数 = 分组数（远小于输入行数），Filter 的代价可忽略。</p>
      */
     private PhysicalNode buildHavingFilter(PhysicalNode upstream, String cond) {
+        // 过滤跑在聚合输出页上（按名精确匹配）→ 按上游输出列归一大小写
+        cond = canonicalizeOrRaw(cond, upstream.outputColumns());
         // 形态①：单个简单谓词 —— 裸列比较（isSimpleFilter）或「左操作数是上游输出列」（无别名聚合
         // 的输出列名带括号，如 count(*)）。★必须由 FilterOperator 自身的编译结果把关：
         // isSimpleFilter 对 `a != b OR c > d` 会因空白 3 段误判为简单谓词，而非标识符列名会让
@@ -10141,25 +10417,27 @@ public final class Planner {
         // 1. 窗口函数需要的列：PARTITION BY + ORDER BY + 输入列
         //    窗口键可以是表达式（coalesce(...) / CASE ...）→ 按表达式引用列收集，
         //    否则扫描会把源列裁光（下游物化窗口键时报「找不到 PARTITION BY 列」）。
+        // ★needed 只存<b>上游规范列名</b>：用户书写大小写（cust_id）与物理列名（CUST_ID）
+        //   不一致时，按原始文本登记会与下面的精确比对不匹配 → 全列被裁成 0 列。
         for (WindowUnit unit : windowUnits(windowItems, select)) {
             Expression.WindowFunction wf = unit.wf();
             for (String p : wf.partitionBy()) {
                 String t = windowKeyText(p);
                 if (SqlTextUtil.isSingleIdentifier(t)) {
-                    needed.add(t);
+                    addCanonicalColumn(needed, upstream, t);
                 } else {
                     for (String c : referencedColumnsOfExpr(t)) {
-                        if (upstream.hasColumn(c)) needed.add(c);
+                        addCanonicalColumn(needed, upstream, c);
                     }
                 }
             }
             for (String o : wf.orderBy()) {
                 String t = windowKeyText(o);
                 if (SqlTextUtil.isSingleIdentifier(t)) {
-                    needed.add(t);
+                    addCanonicalColumn(needed, upstream, t);
                 } else {
                     for (String c : referencedColumnsOfExpr(t)) {
-                        if (upstream.hasColumn(c)) needed.add(c);
+                        addCanonicalColumn(needed, upstream, c);
                     }
                 }
             }
@@ -10172,11 +10450,11 @@ public final class Planner {
                     if (a.isEmpty()) continue;
                     String col = SqlTextUtil.stripQualifier(a);
                     if (!col.isEmpty() && upstream.hasColumn(col)) {
-                        needed.add(col);
+                        addCanonicalColumn(needed, upstream, col);
                         continue;
                     }
                     for (String c : referencedColumnsOfExpr(a)) {
-                        if (upstream.hasColumn(c)) needed.add(c);
+                        addCanonicalColumn(needed, upstream, c);
                     }
                 }
             }
@@ -10195,22 +10473,24 @@ public final class Planner {
             }
             if (text.endsWith("*")) { hasStar = true; continue; } // a.* / b.* → 无法按名裁剪
             String col = SqlTextUtil.stripQualifier(text);
-            if (col != null && upstream.hasColumn(col)) needed.add(col);
-            else if (upstream.hasColumn(text)) needed.add(text);
+            if (col != null && upstream.hasColumn(col)) addCanonicalColumn(needed, upstream, col);
+            else if (upstream.hasColumn(text)) addCanonicalColumn(needed, upstream, text);
             else {
                 // ★聚合项在窗口之前已被下层聚合算子物化为输出列（名 = 别名，无别名时 =
                 //   聚合表达式文本）。上面按「表达式文本 vs 上游列名」匹配不到 `count(*)`
                 //   → 把 `count(*) AS pv` 的 pv 裁掉，窗口之后 buildProject 报
                 //   「找不到聚合输出列 'pv'」。这里按别名 / 聚合输出名补登记。
                 String aggName = item.alias().orElseGet(() -> aggOutputName(text));
-                if (!aggName.isEmpty() && upstream.hasColumn(aggName)) needed.add(aggName);
+                if (!aggName.isEmpty() && upstream.hasColumn(aggName)) {
+                    addCanonicalColumn(needed, upstream, aggName);
+                }
             }
         }
         if (hasStar) {
             // SELECT 含 *：若外层查询提供了列需求（derived table 场景），用它覆盖 * 展开
             if (requiredOutputColumns != null) {
                 for (String col : requiredOutputColumns) {
-                    if (upstream.hasColumn(col)) needed.add(col);
+                    addCanonicalColumn(needed, upstream, col);
                 }
             } else {
                 return upstream; // 顶层查询 SELECT * → 无法裁剪，全部保留
@@ -10594,6 +10874,10 @@ public final class Planner {
     private FragmentSpec.WindowStep toDistributedWindowStep(List<String> inputColumns,
                                                             List<WindowUnit> group,
                                                             long memoryLimit, int numPartitions) {
+        // 窗口键 / 值参数的大小写归一（Worker 按名精确解析窗口输入页）—— 幂等，buildWindows 已归一时原样。
+        group = group.stream()
+                .map(u -> new WindowUnit(canonicalizeWindowFunction(u.wf(), inputColumns), u.out()))
+                .toList();
         Expression.WindowFunction first = group.get(0).wf();
 
         // 键 / 值表达式 → 合成列（与单机 buildWindows 同口径）
@@ -10622,8 +10906,10 @@ public final class Planner {
         }
         List<GroupKeyExpression> computed = new ArrayList<>();
         for (Map.Entry<String, String> e : keyExprCols.entrySet()) {
-            // Worker 侧 ExprParser 不接受限定符 → 物化表达式先去限定符（跳过字符串字面量）
-            String exprText = SqlTextUtil.stripQualifiers(e.getKey());
+            // Worker 侧 ExprParser 不接受限定符 → 物化表达式先去限定符（跳过字符串字面量），
+            // 再按窗口输入页的物理列名归一大小写（合成列在 Worker 发送端求值，按名精确解析）。
+            String exprText = canonicalizeOrRaw(
+                    SqlTextUtil.stripQualifiers(e.getKey()), inputColumns);
             requireWindowInputColumns(inputColumns, referencedColumnsOfExpr(exprText),
                     "键表达式列", e.getKey());
             computed.add(new GroupKeyExpression(e.getValue(), exprText));
@@ -11135,6 +11421,12 @@ public final class Planner {
         // 输出到合成列 __win_expr_<SELECT 项序号>_<窗口序号>，最终投影再把引用回写进表达式。
         // 嵌套窗口同样走分布式：下发格式就是「普通窗口输出列」，外层算术由 Master 的最终投影求值。
         List<WindowUnit> units = windowUnits(windowItems, select);
+        // 窗口键 / 值参数的大小写归一：Worker 侧按名精确解析输入列（大小写不敏感源表如
+        // ClickHouse 会报「列不存在」）；归一同时让同一窗口定义的不同大小写写法归进同一组。
+        List<String> winUpstreamCols = upstream.outputColumns();
+        units = units.stream()
+                .map(u -> new WindowUnit(canonicalizeWindowFunction(u.wf(), winUpstreamCols), u.out()))
+                .toList();
 
         // 按「PARTITION BY + ORDER BY」分组；顺序即 SELECT 中首次出现顺序。
         // ★按「规范化后的键」分组：裸列去限定符 + 小写，ORDER BY 带升降序；表达式键保留原文
@@ -11214,7 +11506,8 @@ public final class Planner {
             List<ScalarProjectOperator.Projection> projections = new ArrayList<>();
             for (Map.Entry<String, String> e : keyExprCols.entrySet()) {
                 validateProjectionExpr(current, e.getKey(), "窗口键表达式列");
-                projections.add(new ScalarProjectOperator.Projection(e.getKey(), e.getValue()));
+                projections.add(new ScalarProjectOperator.Projection(
+                        canonicalizeOrRaw(e.getKey(), current.outputColumns()), e.getValue()));
             }
             ScalarProjectOperator sp = new ScalarProjectOperator(
                     current.operator(), outCols, computed, projections);
@@ -11546,6 +11839,8 @@ public final class Planner {
                 if (!isProjectableExpr(exprText)) {
                     throw unsupported("SELECT 表达式（含窗口函数）: " + text);
                 }
+                // 投影在 Master / Worker 上游页上按名精确求值 → 按上游物理列名归一大小写
+                exprText = canonicalizeOrRaw(exprText, upstream.outputColumns());
                 scalarOut.add(out);
                 scalarProjections.add(new ScalarProjectOperator.Projection(exprText, out));
                 continue;
@@ -11565,6 +11860,8 @@ public final class Planner {
                         ? SqlTextUtil.replaceAggregates(text, nestedAggregateRewrite(select))
                         : text;
                 if (isProjectableExpr(exprText)) {
+                    // 投影按上游输出列物理名精确求值 → 归一大小写（聚合改写后的合成列名不受影响）
+                    exprText = canonicalizeOrRaw(exprText, upstream.outputColumns());
                     scalarOut.add(out);
                     scalarProjections.add(new ScalarProjectOperator.Projection(exprText, out));
                 } else if (hasAggregateCall(text)) {
@@ -11726,9 +12023,25 @@ public final class Planner {
         // 两处收益：① 结果表列头原汁原味（`select USER_ID` 而表里是 user_id 时仍显示 user_id）；
         // ② 运行时按名投影（Page.select）+ 列裁剪按名匹配都是精确字符串比较，用 SQL 文本原名会
         //    匹配失败 → 列被静默丢弃 / 列裁剪失效。
+        // 优先用分析层持久化的列绑定（`o.id` 的限定符已丢失，仅凭文本「id」可能命中别的表
+        // 同名的 case 变体列）；绑定名不在上游时回落文本 CI 匹配。
         String col = SqlTextUtil.stripQualifier(text);
         if (SqlTextUtil.isSingleIdentifier(col)) {
-            String canonical = indexOfOutputColumn(upstream.outputColumns(), col);
+            // 内部物化列（外连接消歧副本 __jk_ID_2 等）不受分析层绑定约束：改写后文本是内部名，
+            // 绑定仍指向原始裸列 ID —— 若按绑定返回会静默取错一侧的值（限定引用 o.id 则必须
+            // 尊重绑定，不能因为上游恰好有同名的另一列就按文本抢绑）。
+            if (isJoinKeyAlias(col) && upstream.outputColumns().contains(col)) {
+                return col;
+            }
+            String bound = boundColumnName(expr);
+            if (bound != null && upstream.outputColumns().contains(bound)) {
+                return bound;
+            }
+            String canonical = bound != null
+                    ? indexOfOutputColumn(upstream.outputColumns(), bound) : null;
+            if (canonical == null) {
+                canonical = indexOfOutputColumn(upstream.outputColumns(), col);
+            }
             if (canonical == null) {
                 throw unsupported("SELECT 列 " + col + " 不在上游输出列中（可用列: "
                         + String.join(", ", upstream.outputColumns()) + "）");
@@ -12359,7 +12672,21 @@ public final class Planner {
             // （同名列的所有出现都保留 —— 副本按出现序号定位，少一个就会错位）。
             Set<String> need = new LinkedHashSet<>(parentRequired);
             for (ColumnAliasOperator.Alias a : ca.aliases()) need.remove(a.aliasName());
-            for (ColumnAliasOperator.Alias a : ca.aliases()) need.add(a.sourceName());
+            // ★按大小写不敏感把「所有物理变体」都保留：join 两侧可能分别叫 Id / ID / id，
+            //   而副本序号的计数口径是大小写不敏感（Planner.physOcc 用 normalize）。
+            //   只加 a.sourceName() 会让 projectColumns 的精确匹配裁掉其它大小写变体，
+            //   运行期 findColumn 按第 k 次出现找不到 → 「同名列副本源列不存在」。
+            List<String> childOut = children.get(0).outputColumns();
+            for (ColumnAliasOperator.Alias a : ca.aliases()) {
+                boolean matched = false;
+                for (String out : childOut) {
+                    if (out.equalsIgnoreCase(a.sourceName())) {
+                        need.add(out);
+                        matched = true;
+                    }
+                }
+                if (!matched) need.add(a.sourceName());
+            }
             return List.of(need);
         }
 

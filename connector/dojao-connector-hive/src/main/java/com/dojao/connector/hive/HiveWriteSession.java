@@ -274,11 +274,13 @@ final class HiveWriteSession implements AutoCloseable {
             writer = openWriter(group);
             writers.put(group.key(), writer);
         }
-        VectorSchemaRoot slice = sliceRows(root, rows, idx);
+        VectorSchemaRoot slice = sliceNeeded(root, rows, idx) ? sliceRows(root, rows, idx) : null;
         try {
-            writer.write(slice);
+            // 页列序 / 行序已与目标数据列一致时直接写（省掉一整页 Arrow 拷贝）：
+            // INSERT INTO ... SELECT * 是常态，旧路径每次写都复制一遍整页，Worker 峰值 ×2。
+            writer.write(slice != null ? slice : root);
         } finally {
-            slice.close();
+            if (slice != null) slice.close();
         }
         if (acid && !insertOnly) {
             // rowId 在同一 (分区, 桶) 内单调递增 —— 轮转出的第二个文件必须接着数，不能从 0 重来
@@ -338,6 +340,27 @@ final class HiveWriteSession implements AutoCloseable {
             case TEXT -> new TextArrowWriter(conf, file, fs, dataFields, sourceIndexes,
                     meta.textDelimiter(), meta.textEscape(), meta.textNullString());
         };
+    }
+
+    /**
+     * 是否必须走 {@link #sliceRows} 复制一页：
+     * 只在「页列已按目标数据列同名同序、且写的是全部行（0..n-1）」时才可省略。
+     *
+     * <p>写入器按<b>位置</b>取列（{@code sourceIndexes = identity}），所以列集/列序必须与
+     * {@link #dataColumnNames} 完全一致；动态分区 / 分桶的「只写部分行」也必须裁行。
+     * 条件不满足就退回原路径，语义不变。</p>
+     */
+    private boolean sliceNeeded(VectorSchemaRoot root, List<Integer> rows, Map<String, Integer> idx) {
+        int n = root.getRowCount();
+        if (rows.size() != n || dataColumnNames.size() != root.getFieldVectors().size()) return true;
+        for (int i = 0; i < n; i++) {
+            if (rows.get(i) != i) return true;
+        }
+        for (int i = 0; i < dataColumnNames.size(); i++) {
+            String pageName = root.getVector(i).getField().getName();
+            if (!dataColumnNames.get(i).equalsIgnoreCase(pageName)) return true;
+        }
+        return false;
     }
 
     /** 取页里选中的行，只留数据列（分区列不落文件）。 */
@@ -644,7 +667,7 @@ final class HiveWriteSession implements AutoCloseable {
     }
 
     /** 目标路径是否同一个（忽略末尾斜杠；Windows 本地路径的分隔符差异也归一）。 */
-    private static boolean sameLocation(String a, String b) {
+    static boolean sameLocation(String a, String b) {
         return normalizeLocation(a).equals(normalizeLocation(b));
     }
 
@@ -658,7 +681,7 @@ final class HiveWriteSession implements AutoCloseable {
     }
 
     /** 异常链里是否出现 HDFS 权限拒绝（{@code AccessControlException: Permission denied}）。 */
-    private static boolean permissionDenied(Throwable t) {
+    static boolean permissionDenied(Throwable t) {
         for (int depth = 0; t != null && depth < 8; depth++) {
             String msg = String.valueOf(t.getMessage());
             if (msg.contains("AccessControlException") || msg.contains("Permission denied")) return true;

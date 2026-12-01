@@ -677,8 +677,8 @@ public class PostgresConnector implements DojaoConnector {
     // ==================== 分区探针（平行 TableScan 用） ====================
 
     /**
-     * 获取表的主键列名。仅返回单列数值型主键（适合范围分区）。
-     * 若为联合主键或非数值型，返回 {@code Optional.empty()}。
+     * 获取表的主键列名。仅返回单列<b>整型</b>主键（适合范围分区）。
+     * 若为联合主键或非整型，返回 {@code Optional.empty()}（无主键/主键不可切分时走 ctid 分区）。
      */
     @Override
     public Optional<String> getPartitionKey(String schema, String table) {
@@ -704,7 +704,7 @@ public class PostgresConnector implements DojaoConnector {
                     int count = 0;
                     while (rs.next()) {
                         count++;
-                        if (count == 1 && isNumericType(rs.getString("udt_name"))) {
+                        if (count == 1 && isIntegerType(rs.getString("udt_name"))) {
                             pkCol = rs.getString("column_name");
                         }
                     }
@@ -748,12 +748,15 @@ public class PostgresConnector implements DojaoConnector {
         return new long[]{0, 0};
     }
 
-    private static boolean isNumericType(String udtName) {
+    /**
+     * 是否可用 {@code long} 无损表达取值范围的整型主键列。只认 int2/int4/int8 ——
+     * {@code numeric} / {@code float4} / {@code float8} 有小数部分，范围边界走
+     * {@code rs.getLong} 会被截断 ⇒ 区间之间出现缝隙，缝隙里的行<b>静默漏读</b>。
+     */
+    private static boolean isIntegerType(String udtName) {
         if (udtName == null) return false;
         String u = udtName.toLowerCase(Locale.ROOT);
-        return u.equals("int2") || u.equals("int4") || u.equals("int8")
-                || u.equals("numeric") || u.equals("float4") || u.equals("float8")
-                || u.contains("serial");
+        return u.equals("int2") || u.equals("int4") || u.equals("int8");
     }
 
     // ==================== 并行扫描分区（主键 → ctid 兜底） ====================

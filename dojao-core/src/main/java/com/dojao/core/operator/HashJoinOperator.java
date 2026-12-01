@@ -930,12 +930,52 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
         // offset 压平成 offset[0]=0 → var 列全部变空串。这里先把 lastSet 置为 outRows-1，再
         // setValueCount → fillHoles 变 no-op；同时补上 valueCount，保证 transfer()/transferTo
         // 拷贝的是真实行数。
+        // ★匹配行的 join key 对齐：外连接右键（或 FULL 两侧）在部分页面形态下可能被写成 NULL，
+        //   而等值 join 的匹配行两侧键值必然相等 —— 用非空的一侧补齐另一侧，保证
+        //   ColumnAlias / 外层 `r.k IS NULL` / `to_date(r.k)` / `r.k+r.k2` 看到真实键值。
+        fixMatchedJoinKeys(j, outVectors, lRowArr, rRowArr, outRows);
         for (FieldVector v : outVectors) {
             if (v instanceof BaseVariableWidthVector dv) dv.setLastSet(outRows - 1);
             v.setValueCount(outRows);
         }
 
         return new VectorSchemaRoot(fields, outVectors, outRows);
+    }
+
+    /** 匹配行 join key 对齐：一侧键为 NULL、另一侧非 NULL 时，用非空侧补齐（等值 join 必然相等）。 */
+    private void fixMatchedJoinKeys(PartitionJoin j, List<FieldVector> outVectors,
+                                    int[] lRowArr, int[] rRowArr, int outRows) {
+        if (joinType == JoinType.INNER || leftKeyColumns.isEmpty()
+                || rightKeyColumns.isEmpty()) {
+            return;
+        }
+        List<Field> leftFields = j.leftSchema.getFields();
+        List<Field> rightFields = j.rightSchema != null
+                ? j.rightSchema.getFields() : declaredRightFields;
+        if (rightFields == null) return;
+        int[] rightMap = j.rightColumnOutputMapping;
+        for (int i = 0; i < leftKeyColumns.size() && i < rightKeyColumns.size(); i++) {
+            int li = indexOfIgnoreCase(leftFields, leftKeyColumns.get(i));
+            int ri = indexOfIgnoreCase(rightFields, rightKeyColumns.get(i));
+            if (li < 0 || ri < 0 || ri >= rightMap.length || rightMap[ri] < 0) continue;
+            FieldVector lv = outVectors.get(li);
+            FieldVector rv = outVectors.get(rightMap[ri]);
+            for (int k = 0; k < outRows; k++) {
+                if (lRowArr[k] < 0 || rRowArr[k] < 0) continue;   // 非匹配行：保持 NULL 补位原样
+                if (rv.isNull(k) && !lv.isNull(k)) {
+                    RowAccumulator.copyColumnBatch(lv, rv, k, k, 1);
+                } else if (lv.isNull(k) && !rv.isNull(k)) {
+                    RowAccumulator.copyColumnBatch(rv, lv, k, k, 1);
+                }
+            }
+        }
+    }
+
+    private static int indexOfIgnoreCase(List<Field> fields, String name) {
+        for (int i = 0; i < fields.size(); i++) {
+            if (fields.get(i).getName().equalsIgnoreCase(name)) return i;
+        }
+        return -1;
     }
 
     /** 定长列左表 gather：源行来自不同持有页，按输出行序写 data buffer + 逐位 validity。 */

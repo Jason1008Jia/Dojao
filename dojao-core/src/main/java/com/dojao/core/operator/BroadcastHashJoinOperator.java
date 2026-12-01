@@ -292,6 +292,7 @@ public class BroadcastHashJoinOperator extends AbstractMeasurableOperator {
                         for (int c = 0; c < rCols; c++) {
                             copyCell(buildVectors.get(c), outVectors.get(lCols + c), rWidths[c], bRow, filled);
                         }
+                        fixMatchedKeys(root.getSchema(), buildSchema, outVectors, lCols, r, bRow, filled);
                         bytes += RowAccumulator.rowBytes(root.getFieldVectors(), r)
                                 + RowAccumulator.rowBytes(buildVectors, bRow);
                         filled++;
@@ -429,6 +430,26 @@ public class BroadcastHashJoinOperator extends AbstractMeasurableOperator {
             }
         } else {
             src.makeTransferPair(dst).copyValueSafe(srcIdx, dstIdx);
+        }
+    }
+
+    /** 匹配行 join key 对齐：外连接右键在退化 schema 下可能为 NULL，用左键补齐（等值 join 必相等）。 */
+    private void fixMatchedKeys(Schema leftSchema, Schema buildSchema,
+                                List<FieldVector> outVectors, int lCols,
+                                int lRow, int bRow, int outRow) {
+        if (joinType == JoinType.INNER || leftKeyColumns.isEmpty() || rightKeyColumns.isEmpty()) {
+            return;
+        }
+        int[] li = resolveKeyIndices(leftSchema, leftKeyColumns);
+        int[] ri = resolveKeyIndices(buildSchema, rightKeyColumns);
+        for (int i = 0; i < li.length && i < ri.length; i++) {
+            FieldVector lv = outVectors.get(li[i]);
+            FieldVector rv = outVectors.get(lCols + ri[i]);
+            if (rv.isNull(outRow) && !lv.isNull(outRow)) {
+                RowAccumulator.copyColumnBatch(lv, rv, outRow, outRow, 1);
+            } else if (lv.isNull(outRow) && !rv.isNull(outRow)) {
+                RowAccumulator.copyColumnBatch(rv, lv, outRow, outRow, 1);
+            }
         }
     }
 
