@@ -1,5 +1,6 @@
 package com.dojao.server.worker;
 
+import com.dojao.common.memory.NodeMemory;
 import com.dojao.core.config.ResourceConfig;
 import com.dojao.core.operator.FragmentSpec;
 import com.dojao.core.runtime.worker.ResourceSummary;
@@ -311,10 +312,21 @@ public final class WorkerManager {
      */
     public void submitFragmentTask(FragmentSpec spec, WorkerTask task,
                                    WorkerTaskExecution execution, Consumer<String> aborter) {
+        // 片段准入水位闸（NodeMemory.admissionGate）：节点堆外用量吃紧时，新片段先不启动 ——
+        // 「上一个查询的构建表还没释放，新片段又带着预算进来」正是共享根被顶到 OOM 的典型路径。
+        // 闸门包在任务体里（池线程内、真正执行前），绝不占用 gRPC 调度线程；有界等待（默认 1 分钟）
+        // 后放行，回到无闸行为由共享根硬上限兜底。等待期间被中断 = 任务已取消，直接退出。
+        WorkerTaskExecution gated = (t, worker) -> {
+            NodeMemory.shared().admissionGate();
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("片段在内存准入等待期间被取消: " + t.taskId());
+            }
+            execution.execute(t, worker);
+        };
         if (spec != null && spec.writesShuffle()) {
-            submitLeafTask(task, execution, aborter);
+            submitLeafTask(task, gated, aborter);
         } else {
-            submitTask(task, execution, aborter);
+            submitTask(task, gated, aborter);
         }
     }
 

@@ -12,11 +12,17 @@ import com.dojao.spi.service.DojaoConnector;
  * <p>纯函数、无状态、无 IO（统计由调用方通过 {@link #estimateBytes} 先探好后传入），
  * 与 {@link ParallelismCalculator} 同款风格 —— 便于离线单测把「什么体量落到什么算法」钉死。</p>
  *
- * <h3>判定依据只有两个数</h3>
+ * <h3>判定依据：两个数 + 一个保守系数</h3>
  * <pre>
  *   s = 单侧估算体量（字节，已含解压膨胀系数）
  *   U = 单台 Worker 的 join 内存预算（{@link #unit}）
+ *   f = 倾斜保守系数（{@code query.join.skewRatio}，默认 1.5，只作用于哈希可行性）
  * </pre>
+ *
+ * <p>{@code U} 由「配置 slot 内存」与心跳上报的两项现实封顶共同决定：<b>最弱一台 Worker 的
+ * 物理可用内存</b>（× {@code query.join.workerMemRatio}）与<b>引擎堆外余量</b>
+ * （{@code directBudgetBytes - directUsedBytes}，即 Arrow 共享根此刻真正还能分配的部分）。
+ * 后者让「别的查询已把 Worker 内存吃掉大半」时规划不再按配置值盲目选 HASH。</p>
  *
  * <h3>为什么是这两个数：三种算法的内存约束不同</h3>
  * <table border="1">
@@ -58,9 +64,12 @@ import com.dojao.spi.service.DojaoConnector;
  *
  * <h3>已知边界（不是 bug，是设计取舍）</h3>
  * <ul>
- *   <li><b>倾斜看不见</b>：{@code B ≤ M} 是<b>总量</b>判据，热点 key 能把单个分区撑爆。
+ *   <li><b>倾斜只能保守假设</b>：{@code B ≤ M} 是<b>总量</b>判据，热点 key 能把单个分区撑爆。
  *       列统计（{@code ColumnStats.distinctCount}）理论上能估最大分组占比，但 MySQL / PostgreSQL 都
- *       不报，覆盖率太低 —— 本期不做，留给运行时兜底（超预算 fail-fast，不静默降级）。</li>
+ *       不报，覆盖率太低 —— 故不做精确估计，改按 {@code query.join.skewRatio}（默认 1.5）把
+ *       build 侧体量整体放大后再判哈希可行性（{@link #hashFeasible}）：等效于假设最热分区 =
+ *       「均匀平均值 × 系数」。广播（整份复制、不分区）与排序归并（可溢写）不受该系数影响。
+ *       系数 1.0 = 关闭；运行期超预算仍 fail-fast，不静默降级。</li>
  *   <li><b>无基数估计 / 无直方图 / 无代价模型</b>：不知道 join 结果多大，也不比较真实的
  *       网络与 IO 代价。这是「可行性启发式」，不是 CBO —— 见 {@code blog16}。</li>
  *   <li><b>阈值是留余量拍的</b>：{@code 0.8} 而不是 {@code 1.0}，因为连接器统计是估算值
@@ -293,25 +302,78 @@ public final class JoinDecider {
     /**
      * 单台 Worker 的 join 内存预算 {@code U}。
      *
-     * <p>{@code min(配置的 slot 内存, 最弱一台 Worker 的物理可用内存 × workerMemRatio)}：</p>
+     * <p>{@code min(配置的 slot 内存, 最弱一台 Worker 的物理可用内存 × workerMemRatio,
+     * 最弱一台 Worker 的引擎堆外余量)}：</p>
      * <ul>
      *   <li>配置值 {@code query.slot.memory} 是<b>主口径</b> —— 它是引擎真正用来卡算子内存的数；</li>
      *   <li>物理可用内存只用来<b>封顶</b>（防止「机器只有 4G 却配了 2G × 8 槽位」这种脱节配置），
      *       且只取一部分：{@code ResourceSummary} 报的是<b>物理内存不是 JVM 堆</b>，占满会误导；</li>
+     *   <li>引擎堆外余量 = 心跳上报的 {@code directBudgetBytes - directUsedBytes}（Arrow 共享根此刻
+     *       真正还能分配的部分）：Worker 上已有别的查询吃掉大半时，「配置说装得下」并不成立 ——
+     *       不收紧就会在运行期撞预约等待 / 超时（见 {@code NodeMemory#reserveNonSpillable}）。
+     *       {@code 0} 是有效值（节点已吃满 → {@code U} 收到下限，决策退化到可溢写路径）；</li>
      *   <li>取<b>最弱一台</b>而非平均 —— 广播要求「每一台」都装得下副本，平均值会让弱机器成为定时炸弹。</li>
      * </ul>
      *
-     * @param memoryLimit              引擎给单个片段的 join 内存预算（{@code query.slot.memory}）
-     * @param weakestWorkerFreeBytes   最弱一台 Worker 的物理可用内存；{@code ≤ 0} = 无心跳数据 → 只用配置值
+     * @param memoryLimit                       引擎给单个片段的 join 内存预算（{@code query.slot.memory}）
+     * @param weakestWorkerFreeBytes            最弱一台 Worker 的物理可用内存；{@code ≤ 0} = 无心跳数据 → 不参与封顶
+     * @param weakestWorkerDirectHeadroomBytes  最弱一台 Worker 的引擎堆外余量；{@code < 0} = 未知
+     *                                          （旧 Worker 心跳无该字段）→ 不参与封顶
      */
-    public static long unit(long memoryLimit, long weakestWorkerFreeBytes) {
-        long fromConfig = Math.max(1L, memoryLimit);
-        if (weakestWorkerFreeBytes <= 0) {
-            return fromConfig;
+    public static long unit(long memoryLimit, long weakestWorkerFreeBytes,
+                            long weakestWorkerDirectHeadroomBytes) {
+        long u = Math.max(1L, memoryLimit);
+        if (weakestWorkerFreeBytes > 0) {
+            long fromPhysical = Math.max(1L,
+                    (long) (weakestWorkerFreeBytes * ResourceConfig.joinWorkerMemRatio()));
+            u = Math.min(u, fromPhysical);
         }
-        long fromPhysical = Math.max(1L,
-                (long) (weakestWorkerFreeBytes * ResourceConfig.joinWorkerMemRatio()));
-        return Math.min(fromConfig, fromPhysical);
+        if (weakestWorkerDirectHeadroomBytes >= 0) {
+            u = Math.min(u, Math.max(1L, weakestWorkerDirectHeadroomBytes));
+        }
+        return u;
+    }
+
+    /** 无引擎堆外余量口径的重载（单机规划 / 旧心跳格式）：只用配置值与物理内存封顶。 */
+    public static long unit(long memoryLimit, long weakestWorkerFreeBytes) {
+        return unit(memoryLimit, weakestWorkerFreeBytes, -1L);
+    }
+
+    // ==================== 倾斜保守 ====================
+
+    /**
+     * 体量按<b>倾斜保守系数</b>放大 —— 哈希可行性判定的口径（见 {@link #hashFeasible}）。
+     *
+     * <p>{@code B ≤ M} 是总量判据，而哈希真正卡的是<b>单个分区</b>：均匀假设下最大分区 ≈
+     * {@code B / 分区数}，但热点 key 可以把它撑到平均值的数倍。规划期看不到 key 分布
+     * （{@code distinctCount} 覆盖率太低），故按 {@code query.join.skewRatio}（默认 1.5）把
+     * build 侧体量整体放大 —— 等效于「最热分区 = 均匀平均值 × 系数」，放大后仍装得下才选 HASH。
+     * 系数 {@code 1.0}（或更小）= 关闭保守化，行为回到旧的纯总量判据。</p>
+     */
+    public static long skewAdjustedBytes(long bytes) {
+        if (bytes < 0) {
+            return bytes;
+        }
+        double factor = ResourceConfig.joinSkewRatio();
+        if (factor <= 1.0) {
+            return bytes;
+        }
+        double scaled = bytes * factor;
+        return scaled >= (double) Long.MAX_VALUE ? Long.MAX_VALUE : (long) Math.ceil(scaled);
+    }
+
+    /**
+     * 哈希可行性：build 侧按倾斜保守系数放大后仍 {@code ≤ U × query.join.largeRatio}。
+     *
+     * <p>体量未知（{@link #UNKNOWN}）或 {@code U ≤ 0} → {@code false}（无法证明装得下，
+     * 交给可溢写的排序归并）。<b>只用于 HASH</b>：广播整份复制、不按 key 分区，与倾斜无关；
+     * 排序归并可溢写，任何倾斜都能跑完。</p>
+     */
+    public static boolean hashFeasible(long buildBytes, long unit) {
+        if (buildBytes < 0 || unit <= 0) {
+            return false;
+        }
+        return skewAdjustedBytes(buildBytes) <= unit * ResourceConfig.joinLargeRatio();
     }
 
     /** 单侧体量相对 {@code U} 的档位。{@code bytes < 0}（未知）一律当 {@link Tier#LARGE}（保守，但其实用不到）。 */
@@ -356,6 +418,9 @@ public final class JoinDecider {
 
         Tier leftTier = tier(leftBytes, unit);
         Tier rightTier = tier(rightBytes, unit);
+        // 哈希可行性按倾斜保守放大后的档位判定；广播（整份复制、不分区）与排序归并（可溢写）
+        // 不受该系数影响，仍用原始档位。
+        Tier hashTier = tier(skewAdjustedBytes(rightBytes), unit);
         String who = joinType + ", 左=" + leftBytes + "B/右=" + rightBytes + "B, U=" + unit + "B, workers=" + workers;
 
         // ① 广播：右表（build 侧）够小、左表（probe 侧）够大 —— 复制小表比打散大表划算。
@@ -368,15 +433,25 @@ public final class JoinDecider {
                     + "省掉大表的 shuffle（" + who + "）");
         }
 
-        // ② 哈希：build 侧（右表）装得进每分区内存预算。
-        if (rightTier != Tier.LARGE) {
+        // ② 哈希：build 侧（右表）按倾斜保守放大后仍装得进每分区内存预算。
+        if (hashTier != Tier.LARGE) {
             return new Decision(Algorithm.HASH, BuildSide.RIGHT, leftTier, rightTier, leftBytes, rightBytes,
-                    unit, "右表(build 侧)为中/小表(≤U×largeRatio)，哈希表装得下（" + who + "）");
+                    unit, "右表(build 侧)为小/中表(≤U×largeRatio)，哈希表装得下" + skewNote() + "（" + who + "）");
         }
 
         // ③ 排序归并：build 侧超出内存预算 → 走可溢写路径。
+        String why = rightTier == Tier.LARGE
+                ? "右表(build 侧)超出 U×largeRatio，哈希表装不下 → 排序归并（两侧排序可溢写）"
+                : "右表(build 侧)原始体量为小/中表，但按倾斜保守放大后超出 U×largeRatio"
+                        + "（热点 key 可能撑爆单分区）→ 排序归并（两侧排序可溢写）" + skewNote();
         return new Decision(Algorithm.SORT_MERGE, BuildSide.RIGHT, leftTier, rightTier, leftBytes, rightBytes,
-                unit, "右表(build 侧)超出 U×largeRatio，哈希表装不下 → 排序归并（两侧排序可溢写）（" + who + "）");
+                unit, why + "（" + who + "）");
+    }
+
+    /** 理由文案里的倾斜口径说明（系数 = 1.0 时为空串，保持旧文案不啰嗦）。 */
+    private static String skewNote() {
+        double f = ResourceConfig.joinSkewRatio();
+        return f > 1.0 ? String.format("（build 体量按倾斜保守系数 ×%.2f 放大后判定）", f) : "";
     }
 
     /**
@@ -397,18 +472,24 @@ public final class JoinDecider {
                     unit, "build 侧体量未知 → 走最保守的可溢写排序归并");
         }
         Tier rightTier = tier(rightBytes, unit);
+        Tier hashTier = tier(skewAdjustedBytes(rightBytes), unit);
         String who = joinType + ", 左=未知/右=" + rightBytes + "B, U=" + unit + "B";
         if (rightTier == Tier.SMALL && broadcastSafe(joinType) && ResourceConfig.joinBroadcastEnabled()) {
             return new Decision(Algorithm.BROADCAST, BuildSide.RIGHT, Tier.LARGE, rightTier, UNKNOWN, rightBytes,
                     unit, "右表够小(≤U×smallRatio)：整份复制到每台 Worker，省掉左表（中间结果）的 shuffle（"
                     + who + "）");
         }
-        if (rightTier != Tier.LARGE) {
+        if (hashTier != Tier.LARGE) {
             return new Decision(Algorithm.HASH, BuildSide.RIGHT, Tier.LARGE, rightTier, UNKNOWN, rightBytes,
-                    unit, "右表(build 侧)装得下每分区预算(≤U×largeRatio)，左表体量未知不构成阻碍（" + who + "）");
+                    unit, "右表(build 侧)装得下每分区预算(≤U×largeRatio)，左表体量未知不构成阻碍"
+                    + skewNote() + "（" + who + "）");
         }
+        String why = rightTier == Tier.LARGE
+                ? "右表(build 侧)超出 U×largeRatio → 排序归并"
+                : "右表(build 侧)原始体量为小/中表，但按倾斜保守放大后超出 U×largeRatio"
+                        + "（热点 key 可能撑爆单分区）→ 排序归并" + skewNote();
         return new Decision(Algorithm.SORT_MERGE, BuildSide.RIGHT, Tier.LARGE, rightTier, UNKNOWN, rightBytes,
-                unit, "右表(build 侧)超出 U×largeRatio → 排序归并（" + who + "）");
+                unit, why + "（" + who + "）");
     }
 
     /**

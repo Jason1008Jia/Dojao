@@ -140,6 +140,16 @@ public final class ResourceConfig {
     public static final String QUERY_MEMORY_LOW_WATERMARK = "query.memory.lowWatermark";
     /** 单次背压<b>最长</b>等待毫秒（{@code query.memory.throttleMaxMs}，默认 1000）—— 有界等待，绝不永久阻塞。 */
     public static final String QUERY_MEMORY_THROTTLE_MAX_MS = "query.memory.throttleMaxMs";
+    /**
+     * 不可溢写内存（HashJoin 构建表）预约上限占 Arrow 预算的比例（{@code query.memory.reserveRatio}，
+     * (0,1]，默认 0.8）。余量留给可溢写算子 / 交换缓冲 / 瞬时翻倍峰值。
+     */
+    public static final String QUERY_MEMORY_RESERVE_RATIO = "query.memory.reserveRatio";
+    /**
+     * 预约获得 / 片段准入的最长等待毫秒（{@code query.memory.waitMaxMs}，默认 60000 = 1 分钟）——
+     * 有界等待：等别的构建表释放 / 用量回落到低水位；超时则预约路径响亮失败、准入路径放行。
+     */
+    public static final String QUERY_MEMORY_WAIT_MAX_MS = "query.memory.waitMaxMs";
     /** 单 Worker 并发片段数上限的显式覆盖（{@code query.memory.maxFragments}）；默认 = 2 × {@code system.worker.parallelism}。 */
     public static final String QUERY_MEMORY_MAX_FRAGMENTS = "query.memory.maxFragments";
     /**
@@ -265,6 +275,12 @@ public final class ResourceConfig {
     public static final String QUERY_JOIN_LARGE_RATIO = "query.join.largeRatio";
     /** 判定基准 U 里「最弱一台 worker 物理可用内存」的占比（{@code query.join.workerMemRatio}）。 */
     public static final String QUERY_JOIN_WORKER_MEM_RATIO = "query.join.workerMemRatio";
+    /**
+     * 哈希可行性的<b>倾斜保守系数</b>（{@code query.join.skewRatio}，默认 1.5）：build 侧体量先按该系数
+     * 放大再定档 —— 等效于假设「最热分区 = 均匀平均值 × 系数」，热点 key 撑爆单分区的风险在规划期
+     * 提前让路（退化到可溢写的排序归并）。1.0 = 关闭。
+     */
+    public static final String QUERY_JOIN_SKEW_RATIO = "query.join.skewRatio";
     /** 广播 join 开关（{@code query.join.broadcast.enabled}）。 */
     public static final String QUERY_JOIN_BROADCAST_ENABLED = "query.join.broadcast.enabled";
     /** 文件型压缩数据源的「解压膨胀系数」（{@code query.join.compressedExpandRatio}）。 */
@@ -336,6 +352,10 @@ public final class ResourceConfig {
     public static final double DEFAULT_MEMORY_LOW_WATERMARK = 0.75;
     /** 单次背压最长等待默认 1000ms（有界，避免跨查询循环等待死锁）。 */
     public static final long DEFAULT_MEMORY_THROTTLE_MAX_MS = 1000L;
+    /** 不可溢写预约上限占 Arrow 预算的比例默认 0.8。 */
+    public static final double DEFAULT_MEMORY_RESERVE_RATIO = 0.8;
+    /** 预约 / 准入有界等待默认 60000ms（1 分钟）。 */
+    public static final long DEFAULT_MEMORY_WAIT_MAX_MS = 60_000L;
     /** 传输层预留比例默认 0.2：堆外的 20% 留给 Netty/gRPC（不经 Arrow 记账），Arrow 只用其余部分。 */
     public static final double DEFAULT_MEMORY_TRANSPORT_RESERVE_RATIO = 0.2;
     /** 传输层预留的绝对上限 1g：大节点（如 32g 堆外）留 20% 过多，1g 已足够数百条 Flight 流。 */
@@ -417,6 +437,12 @@ public final class ResourceConfig {
     public static final double DEFAULT_JOIN_LARGE_RATIO = 0.8;
     /** 判定基准里 worker 物理可用内存的默认占比 0.5（物理内存 ≠ 堆，只当上限用，不敢占满）。 */
     public static final double DEFAULT_JOIN_WORKER_MEM_RATIO = 0.5;
+    /**
+     * 哈希可行性默认按 build 体量 ×1.5 保守放大：连接器统计本就估不准（largeRatio 只留 20%），
+     * 而热点 key 能把单个哈希分区撑到均值数倍。1.5 是「不把小众倾斜误伤成全部排序归并」的折中，
+     * 可调 1.0 关闭。
+     */
+    public static final double DEFAULT_JOIN_SKEW_RATIO = 1.5;
     /** 广播默认开启。 */
     public static final boolean DEFAULT_JOIN_BROADCAST_ENABLED = true;
     /** 文件型压缩数据源默认膨胀系数 1.0：按文件字节估内存，若数据源是 ORC/Parquet 等压缩格式可调高。 */
@@ -505,6 +531,8 @@ public final class ResourceConfig {
         publish(NodeMemory.PROP_HIGH_WATERMARK, Double.toString(memoryHighWatermark()), ifAbsent);
         publish(NodeMemory.PROP_LOW_WATERMARK, Double.toString(memoryLowWatermark()), ifAbsent);
         publish(NodeMemory.PROP_THROTTLE_MAX_MS, Long.toString(memoryThrottleMaxMs()), ifAbsent);
+        publish(NodeMemory.PROP_RESERVE_RATIO, Double.toString(memoryReserveRatio()), ifAbsent);
+        publish(NodeMemory.PROP_WAIT_MAX_MS, Long.toString(memoryWaitMaxMs()), ifAbsent);
     }
 
     /**
@@ -878,6 +906,17 @@ public final class ResourceConfig {
     /** 单次背压最长等待毫秒（{@code query.memory.throttleMaxMs}，≥ 0）。 */
     public static long memoryThrottleMaxMs() {
         return Math.max(0L, longValue(QUERY_MEMORY_THROTTLE_MAX_MS, DEFAULT_MEMORY_THROTTLE_MAX_MS));
+    }
+
+    /** 不可溢写预约上限占比（{@code query.memory.reserveRatio}，(0,1]）。 */
+    public static double memoryReserveRatio() {
+        double d = doubleValue(QUERY_MEMORY_RESERVE_RATIO, DEFAULT_MEMORY_RESERVE_RATIO);
+        return d > 0 && d <= 1 ? d : DEFAULT_MEMORY_RESERVE_RATIO;
+    }
+
+    /** 预约获得 / 片段准入的最长等待毫秒（{@code query.memory.waitMaxMs}，≥ 0）。 */
+    public static long memoryWaitMaxMs() {
+        return Math.max(0L, longValue(QUERY_MEMORY_WAIT_MAX_MS, DEFAULT_MEMORY_WAIT_MAX_MS));
     }
 
     /**
@@ -1316,6 +1355,18 @@ public final class ResourceConfig {
     public static double joinWorkerMemRatio() {
         double d = doubleValue(QUERY_JOIN_WORKER_MEM_RATIO, DEFAULT_JOIN_WORKER_MEM_RATIO);
         return d > 0 && d <= 1.0 ? d : DEFAULT_JOIN_WORKER_MEM_RATIO;
+    }
+
+    /**
+     * 哈希可行性的倾斜保守系数（{@code query.join.skewRatio}，≥ 1.0）。
+     *
+     * <p>build 侧体量按该系数放大后再与 {@code U × largeRatio} 比较：热点 key 集中的单分区
+     * 可比均匀平均值大数倍，而规划期看不到 key 分布（{@code distinctCount} 覆盖率太低）——
+     * 放大后仍装得下才敢选 HASH。非法值 / 小于 1 → 默认 1.5；{@code 1.0} = 关闭该保守化。</p>
+     */
+    public static double joinSkewRatio() {
+        double d = doubleValue(QUERY_JOIN_SKEW_RATIO, DEFAULT_JOIN_SKEW_RATIO);
+        return d >= 1.0 && d <= 100.0 ? d : DEFAULT_JOIN_SKEW_RATIO;
     }
 
     /** 广播 join 开关（{@code query.join.broadcast.enabled}，默认开）。关掉后 auto 只会选 hash / sort_merge。 */

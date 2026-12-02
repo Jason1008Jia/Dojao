@@ -84,6 +84,8 @@ public final class ControlSerde {
                 .setProcessRssBytes(r.processRssBytes())
                 .setNetRxBytes(r.netRxBytes())
                 .setNetTxBytes(r.netTxBytes())
+                .setDirectReservedBytes(r.directReservedBytes())
+                .setDirectReserveBudgetBytes(r.directReserveBudgetBytes())
                 .addAllAllocators(r.allocators().stream()
                         .map(a -> AllocatorUsageMsg.newBuilder()
                                 .setCategory(a.category())
@@ -107,7 +109,8 @@ public final class ControlSerde {
                                 u.getPeakBytes(), u.getLimitBytes()))
                         .toList(),
                 m.getDiskReadBytes(), m.getDiskWriteBytes(), m.getProcessRssBytes(),
-                m.getNetRxBytes(), m.getNetTxBytes());
+                m.getNetRxBytes(), m.getNetTxBytes(),
+                m.getDirectReservedBytes(), m.getDirectReserveBudgetBytes());
     }
 
     public static WorkerStateMsg toState(WorkerState s) {

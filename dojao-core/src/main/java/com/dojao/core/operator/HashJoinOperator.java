@@ -121,6 +121,24 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
     private volatile int buildBudgetPartitions;
     private final BufferAllocator allocator;
     /**
+     * 不可溢写构建表的节点级预约（构建中按<b>实见估算</b>增量取得，{@code doClose} 全量归还）。
+     *
+     * <p>构建表一旦建起来就<b>不可缩小</b> —— 若每个 join 都「先分配再说」，合账时谁最后申请
+     * 谁撞共享根最后 1KB 抛 Arrow OOM。运行期没有可靠的「事先估算」（build 页随 shuffle 到达），
+     * 故按 {@code JoinHashTable.estimateMemoryBytes()} 的实见大小增量预约（含增长余量）：
+     * 余量不足时向 {@link NodeMemory#reserveNonSpillable} 有界等待（等别的构建表释放），
+     * 超时响亮失败（该查询失败、节点存活）。<b>不能按 memoryLimit 整槽预约</b>：槽预算 × 并发
+     * 片段数（如 3 Worker × 2 join 级）轻易超过节点预约上限 —— 而真实 build 可能只有几 MB，
+     * 虚占会制造「谁都在等、谁也不放」的跨片段等待环。</p>
+     */
+    private final List<NodeMemory.Reservation> buildReservations =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+    /** 当前已取得的构建预约字节合计（{@link #buildReserveLock} / volatile 读）。 */
+    private volatile long reservedBuildBytes;
+    private final Object buildReserveLock = new Object();
+    /** 各分区构建表的实见估算（增量预约的判据；分区线程各自写自己的槽位）。 */
+    private final AtomicLong[] partitionBuildEstimate;
+    /**
      * 右表（build 侧）<b>声明列</b>，来自计划期（{@code JoinStep.declaredRightFields}）；null/空 = 未声明。
      *
      * <p><b>为什么必须有</b>：输出 schema 原来只在 build 侧<b>收到过页</b>时才能确定
@@ -334,11 +352,13 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
         this.partitionRowsOut = new AtomicLong[this.numPartitions];
         this.partitionBytesIn = new AtomicLong[this.numPartitions];
         this.partitionBytesOut = new AtomicLong[this.numPartitions];
+        this.partitionBuildEstimate = new AtomicLong[this.numPartitions];
         this.partitionDone = new boolean[this.numPartitions];
         for (int i = 0; i < this.numPartitions; i++) {
             partitionRowsOut[i] = new AtomicLong();
             partitionBytesIn[i] = new AtomicLong();
             partitionBytesOut[i] = new AtomicLong();
+            partitionBuildEstimate[i] = new AtomicLong();
         }
     }
 
@@ -442,6 +462,44 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
                 numPartitions, joinType, numPartitions, buildBudgetPartitions);
     }
 
+    /**
+     * 增量取得构建表预约：目标 = {@code min(memoryLimit, 实见估算 + max(估算/4, 1MB))}。
+     *
+     * <p>构建开始前没有可靠估算（build 页随 shuffle 到达），故按实见大小逐步取得；25%/1MB 的
+     * 增长余量避免每插一页都来排队。余量不足时在节点台账上有界等待（query.memory.waitMaxMs，
+     * 默认 1 分钟），超时抛 {@link NodeMemory.ReservationTimeoutException}——构建线程失败、
+     * 查询响亮失败、节点存活。整算子预约合计封顶 {@link #memoryLimit}（与 build 守卫同口径）。</p>
+     */
+    private void ensureBuildReserved(long needBytes) throws InterruptedException {
+        if (needBytes <= 0L || needBytes <= reservedBuildBytes) {
+            return;
+        }
+        synchronized (buildReserveLock) {
+            if (needBytes <= reservedBuildBytes) {
+                return;
+            }
+            long target = Math.min(memoryLimit,
+                    needBytes + Math.max(needBytes / 4, 1L * 1024 * 1024));
+            if (target <= reservedBuildBytes) {
+                return;
+            }
+            long delta = target - reservedBuildBytes;
+            NodeMemory.Reservation r = NodeMemory.shared().reserveNonSpillable(
+                    "HashJoin(" + joinType + ", build<=" + formatBytes(memoryLimit) + ")", delta);
+            buildReservations.add(r);
+            reservedBuildBytes += delta;
+        }
+    }
+
+    /** 归还全部构建预约（幂等；doClose 单点调用，wait 线程先被中断终止）。 */
+    private void releaseBuildReservations() {
+        for (NodeMemory.Reservation r : buildReservations) {
+            r.close();
+        }
+        buildReservations.clear();
+        reservedBuildBytes = 0L;
+    }
+
     @Override
     protected Page doNext() throws Exception {
         while (!eofReturned) {
@@ -478,6 +536,7 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
         try { leftPart.close(); } catch (Exception ignored) {}
         try { rightPart.close(); } catch (Exception ignored) {}
         allocator.close();
+        releaseBuildReservations();   // 构建表已随 allocator 释放，节点预约全量归还（幂等）
     }
 
     // ==================== 工作线程：每分区独立 build/probe/send ====================
@@ -611,6 +670,14 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
                             "HashJoin partition %d build side too large: %s exceeds per-partition budget %s",
                             j.pid, formatBytes(mem), formatBytes(memBudget)));
                 }
+                // 节点级不可溢写台账：按全算子实见估算增量预约（余量不足时有界等待，超时响亮失败）。
+                // 放在 build 守卫之后：守卫先按本地预算硬顶，台账只解决「多个合规构建表合账超根」。
+                partitionBuildEstimate[j.pid].set(mem);
+                long totalBuildEstimate = 0L;
+                for (AtomicLong est : partitionBuildEstimate) {
+                    totalBuildEstimate += est.get();
+                }
+                ensureBuildReserved(totalBuildEstimate);
             } finally {
                 page.close();
             }

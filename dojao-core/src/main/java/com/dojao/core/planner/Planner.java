@@ -4104,7 +4104,8 @@ public final class Planner {
         } catch (RuntimeException e) {
             rightBytes = JoinDecider.UNKNOWN;
         }
-        return JoinDecider.tier(rightBytes, context.memoryLimit()) == JoinDecider.Tier.LARGE;
+        // 倾斜保守：build 侧体量按 query.join.skewRatio 放大后仍装得下才用哈希，否则可溢写排序归并。
+        return !JoinDecider.hashFeasible(rightBytes, context.memoryLimit());
     }
 
     /**
@@ -4329,7 +4330,8 @@ public final class Planner {
     private FragmentSpec.JoinAlgorithm chooseDerivedJoinAlgorithm(
             DerivedPlan dp, LogicalPlan.ResolvedRelation peerRel, DojaoConnector peerProbe,
             DojaoConnector innerProbe, boolean leftIsDerived, List<WorkerRegistration> workers) {
-        long unit = JoinDecider.unit(context.memoryLimit(), weakestFreeBytes(workers));
+        long unit = JoinDecider.unit(context.memoryLimit(), weakestFreeBytes(workers),
+                weakestDirectHeadroomBytes(workers));
         long buildBytes;
         if (leftIsDerived) {
             // 派生在 SQL 左 ⇒ 右表（peer）是 build 侧。
@@ -4341,10 +4343,10 @@ public final class Planner {
             buildBytes = JoinDecider.estimateBytes(statsProbe(innerProbe),
                     req.catalog(), req.schema(), req.table(), req.filterExpression().orElse(null));
         }
-        FragmentSpec.JoinAlgorithm auto =
-                JoinDecider.tier(buildBytes, unit) == JoinDecider.Tier.LARGE
-                        ? FragmentSpec.JoinAlgorithm.SORT_MERGE
-                        : FragmentSpec.JoinAlgorithm.HASH;
+        // 倾斜保守：build 侧体量按 query.join.skewRatio 放大后仍装得下才用哈希。
+        FragmentSpec.JoinAlgorithm auto = JoinDecider.hashFeasible(buildBytes, unit)
+                ? FragmentSpec.JoinAlgorithm.HASH
+                : FragmentSpec.JoinAlgorithm.SORT_MERGE;
         // 逃生门与两表 join 同口径（query.join.algorithm = hash / sort_merge）：
         // 广播不适用于派生 join（StageScheduler 未切 REPLICATE 分区），强制 broadcast 时忽略。
         FragmentSpec.JoinAlgorithm algorithm = auto;
@@ -6810,7 +6812,8 @@ public final class Planner {
                 leftCatalog, leftSchema, leftTable, leftFilter);
         long rightBytes = JoinDecider.estimateBytes(statsProbe(rightProbe),
                 rightCatalog, rightSchema, rightTable, rightFilter);
-        long unit = JoinDecider.unit(context.memoryLimit(), weakestFreeBytes(workers));
+        long unit = JoinDecider.unit(context.memoryLimit(), weakestFreeBytes(workers),
+                weakestDirectHeadroomBytes(workers));
         int nWorkers = workers.size();
 
         JoinDecider.Decision forced = JoinDecider.forced(ResourceConfig.joinAlgorithm(),
@@ -6838,7 +6841,8 @@ public final class Planner {
                                                             JoinType jt, List<WorkerRegistration> workers) {
         long rightBytes = JoinDecider.estimateBytes(statsProbe(rightProbe),
                 rightCatalog, rightSchema, rightTable, rightFilter);
-        long unit = JoinDecider.unit(context.memoryLimit(), weakestFreeBytes(workers));
+        long unit = JoinDecider.unit(context.memoryLimit(), weakestFreeBytes(workers),
+                weakestDirectHeadroomBytes(workers));
         // 逃生门与单 join / 链末层同口径：中间层不支持广播（需新的片段编排），强制 broadcast 时忽略。
         JoinDecider.Decision forced = JoinDecider.forced(ResourceConfig.joinAlgorithm(),
                 JoinDecider.UNKNOWN, rightBytes, unit, workers.size(), jt);
@@ -6846,9 +6850,10 @@ public final class Planner {
             System.err.printf("[Planner] join 链中间层选型（强制）%s%n", forced.describe());
             return FragmentSpec.JoinAlgorithm.valueOf(forced.algorithm().name());
         }
-        return JoinDecider.tier(rightBytes, unit) == JoinDecider.Tier.LARGE
-                ? FragmentSpec.JoinAlgorithm.SORT_MERGE
-                : FragmentSpec.JoinAlgorithm.HASH;
+        // 倾斜保守：build 侧体量按 query.join.skewRatio 放大后仍装得下才用哈希。
+        return JoinDecider.hashFeasible(rightBytes, unit)
+                ? FragmentSpec.JoinAlgorithm.HASH
+                : FragmentSpec.JoinAlgorithm.SORT_MERGE;
     }
 
     /**
@@ -6873,7 +6878,8 @@ public final class Planner {
                                                                 List<WorkerRegistration> workers) {
         long rightBytes = JoinDecider.estimateBytes(statsProbe(rightProbe),
                 rightRel.catalog(), rightRel.schema(), rightRel.table(), rightFilter);
-        long unit = JoinDecider.unit(context.memoryLimit(), weakestFreeBytes(workers));
+        long unit = JoinDecider.unit(context.memoryLimit(), weakestFreeBytes(workers),
+                weakestDirectHeadroomBytes(workers));
         int nWorkers = workers.size();
 
         JoinDecider.Decision forced = JoinDecider.forced(ResourceConfig.joinAlgorithm(),
@@ -6896,6 +6902,43 @@ public final class Planner {
             long free = Math.max(0L, w.lastResource().totalMemoryBytes() - w.lastResource().usedMemoryBytes());
             if (free > 0 && (min < 0 || free < min)) {
                 min = free;
+            }
+        }
+        return min;
+    }
+
+    /**
+     * 最弱一台 Worker 的<b>引擎堆外余量（扣掉在跑查询承诺后）</b>，规划期用它封顶 join 预算 {@code U}。
+     *
+     * <p>两条约束取小：</p>
+     * <ul>
+     *   <li><b>实际余量</b> = {@code directBudgetBytes - directUsedBytes}：Arrow 共享根此刻真正还能分配的字节数；</li>
+     *   <li><b>承诺余量</b> = {@code directReserveBudgetBytes - directReservedBytes}：不可溢写预约台账
+     *       （{@code NodeMemory.reserveNonSpillable}）还能承诺多少 —— 已被在跑 HashJoin 构建表预订的内存，
+     *       就算此刻还没分配完，也不该被规划当成本查询的可乘之机。</li>
+     * </ul>
+     *
+     * <p>Worker 上别的查询把内存吃掉 / 预订掉大半时，配置的 slot 内存不再等于「能装下」——
+     * 不收紧就会在运行期撞预约等待 / 超时。旧 Worker 心跳没有承诺字段（{@code ≤ 0} = 未知）时
+     * 只按实际余量封顶，行为与滚动升级前一致。</p>
+     *
+     * @return {@code -1} = 无心跳数据（不参与封顶）；
+     *         {@code 0} 是有效值（节点已吃满 → U 收到下限，决策退化到可溢写路径）
+     */
+    private static long weakestDirectHeadroomBytes(List<WorkerRegistration> workers) {
+        long min = -1L;
+        for (WorkerRegistration w : workers) {
+            if (w.lastResource() == null) continue;
+            long budget = w.lastResource().directBudgetBytes();
+            if (budget <= 0) continue;
+            long headroom = Math.max(0L, budget - w.lastResource().directUsedBytes());
+            long reserveBudget = w.lastResource().directReserveBudgetBytes();
+            if (reserveBudget > 0) {
+                long commitHeadroom = Math.max(0L, reserveBudget - w.lastResource().directReservedBytes());
+                headroom = Math.min(headroom, commitHeadroom);
+            }
+            if (min < 0 || headroom < min) {
+                min = headroom;
             }
         }
         return min;

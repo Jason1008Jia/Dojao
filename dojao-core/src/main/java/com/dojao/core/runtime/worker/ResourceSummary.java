@@ -35,8 +35,11 @@ import java.util.List;
  * @param processRssBytes  本进程常驻内存 RSS（Linux {@code /proc/self/status} 的 VmRSS；取不到为 0）
  * @param netRxBytes       网络命名空间累计接收字节（Linux {@code /proc/net/dev} 各非回环接口 rx 之和；非 Linux 为 0）
  * @param netTxBytes       网络命名空间累计发送字节（Linux {@code /proc/net/dev} 各非回环接口 tx 之和；非 Linux 为 0）
+ * @param directReservedBytes      不可溢写预约台账已承诺字节（{@link NodeMemory#reservedBytes()}；旧心跳缺省 0）
+ * @param directReserveBudgetBytes 预约承诺上限（{@link NodeMemory#reservationBudgetBytes()}；
+ *                                 {@code ≤ 0} = 未知（旧 Worker 心跳无该字段），规划期不参与封顶）
  * @author jiaxin
- * @version 1.3
+ * @version 1.4
  * @date 2026/8/11
  */
 public record ResourceSummary(int cpuCores, int cpuUsagePct, long totalMemoryBytes, long usedMemoryBytes,
@@ -44,7 +47,8 @@ public record ResourceSummary(int cpuCores, int cpuUsagePct, long totalMemoryByt
                               long heapUsedBytes, long heapMaxBytes, int threadCount,
                               long directUsedBytes, long directBudgetBytes, List<AllocatorUsage> allocators,
                               long diskReadBytes, long diskWriteBytes, long processRssBytes,
-                              long netRxBytes, long netTxBytes) {
+                              long netRxBytes, long netTxBytes,
+                              long directReservedBytes, long directReserveBudgetBytes) {
 
     /**
      * 旧 11 参构造（兼容既有探针 / 测试的位置参数调用）：直接内存 / 磁盘 IO / RSS / 网络字段缺省 0 / 空表。
@@ -54,7 +58,22 @@ public record ResourceSummary(int cpuCores, int cpuUsagePct, long totalMemoryByt
                            long heapUsedBytes, long heapMaxBytes, int threadCount) {
         this(cpuCores, cpuUsagePct, totalMemoryBytes, usedMemoryBytes, totalDiskBytes, freeDiskBytes,
                 maxConcurrency, timestampNanos, heapUsedBytes, heapMaxBytes, threadCount,
-                0L, 0L, List.of(), 0L, 0L, 0L, 0L, 0L);
+                0L, 0L, List.of(), 0L, 0L, 0L, 0L, 0L, 0L, 0L);
+    }
+
+    /**
+     * 旧 19 参构造（兼容既有探针 / 测试的位置参数调用）：预约承诺字段缺省 0（= 未知，规划期不参与封顶）。
+     */
+    public ResourceSummary(int cpuCores, int cpuUsagePct, long totalMemoryBytes, long usedMemoryBytes,
+                           long totalDiskBytes, long freeDiskBytes, int maxConcurrency, long timestampNanos,
+                           long heapUsedBytes, long heapMaxBytes, int threadCount,
+                           long directUsedBytes, long directBudgetBytes, List<AllocatorUsage> allocators,
+                           long diskReadBytes, long diskWriteBytes, long processRssBytes,
+                           long netRxBytes, long netTxBytes) {
+        this(cpuCores, cpuUsagePct, totalMemoryBytes, usedMemoryBytes, totalDiskBytes, freeDiskBytes,
+                maxConcurrency, timestampNanos, heapUsedBytes, heapMaxBytes, threadCount,
+                directUsedBytes, directBudgetBytes, allocators, diskReadBytes, diskWriteBytes,
+                processRssBytes, netRxBytes, netTxBytes, 0L, 0L);
     }
 
     /** 采集本节点当前资源摘要。 */
@@ -100,6 +119,9 @@ public record ResourceSummary(int cpuCores, int cpuUsagePct, long totalMemoryByt
         NodeMemory nm = NodeMemory.shared();
         long directUsed = nm.allocatedBytes();
         long directBudget = nm.budgetBytes();
+        // 不可溢写预约台账：Master 规划期据此扣减「在跑查询承诺」，避免在已被预订的内存上再选 HASH。
+        long directReserved = nm.reservedBytes();
+        long directReserveBudget = nm.reservationBudgetBytes();
         List<AllocatorUsage> allocators = nm.snapshot();
 
         // 进程级磁盘 IO（累计字节；非 Linux 无 /proc/self/io → 0）
@@ -110,7 +132,8 @@ public record ResourceSummary(int cpuCores, int cpuUsagePct, long totalMemoryByt
 
         return new ResourceSummary(cores, cpuPct, totalMem, usedMem, totalDisk, freeDisk, maxConcurrency,
                 System.nanoTime(), heapUsed, heapMax, threads, directUsed, directBudget, allocators,
-                diskIo[0], diskIo[1], readProcessRssBytes(), netIo[0], netIo[1]);
+                diskIo[0], diskIo[1], readProcessRssBytes(), netIo[0], netIo[1],
+                directReserved, directReserveBudget);
     }
 
     /**
@@ -226,6 +249,7 @@ public record ResourceSummary(int cpuCores, int cpuUsagePct, long totalMemoryByt
                 .append(" slots=").append(maxConcurrency)
                 .append(" heap=").append(human(heapUsedBytes)).append('/').append(human(heapMaxBytes))
                 .append(" direct=").append(human(directUsedBytes)).append('/').append(human(directBudgetBytes))
+                .append(" commit=").append(human(directReservedBytes)).append('/').append(human(directReserveBudgetBytes))
                 .append(" threads=").append(threadCount)
                 .append(" io=r").append(human(diskReadBytes)).append("/w").append(human(diskWriteBytes))
                 .append(" rss=").append(human(processRssBytes))

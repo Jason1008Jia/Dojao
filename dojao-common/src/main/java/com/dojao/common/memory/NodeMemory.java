@@ -13,10 +13,12 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * <b>节点（进程）级共享内存分配器 + 背压闸门 + 按类别统计</b> —— 把「每个算子 / 连接器 / 传输各自拿一个
- * 整机级分配器」收敛成「全进程共享一个根，各方挂子分配器」，并在内存吃紧时对<b>读取端</b>施加有界背压。
+ * <b>节点（进程）级共享内存分配器 + 背压闸门 + 不可溢写预约台账 + 按类别统计</b> —— 把「每个算子 /
+ * 连接器 / 传输各自拿一个整机级分配器」收敛成「全进程共享一个根，各方挂子分配器」，并在内存吃紧时对
+ * <b>读取端</b>施加有界背压、对<b>不可溢写的大块内存</b>（HashJoin 构建表）施加节点级准入。
  *
  * <p><b>为什么在 {@code dojao-common}</b>：连接器是<b>插件</b>，只依赖 {@code dojao-spi} → {@code dojao-common}，
  * 不能反向依赖 {@code dojao-core}；传输 / 网关在 {@code dojao-server}。要让「算子 + 连接器 + 传输」
@@ -27,7 +29,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * {@code -XX:MaxDirectMemorySize} ⇒ 轻则 Arrow OOM，重则内核 OOM-killer 杀进程（<b>日志无 Java 异常</b>，
  * 表现为「一跑开窗/聚合 worker 就莫名挂了」）。</p>
  *
- * <h3>两级保护</h3>
+ * <h3>三层保护</h3>
  * <ol>
  *   <li><b>硬上限（兜底）</b>：所有消费方共享 {@link #root}，其上限 = 本节点堆外总量
  *       <b>扣除传输层预留</b>（见 {@link #PROP_DIRECT_BYTES}）。
@@ -36,11 +38,18 @@ import java.util.concurrent.CopyOnWriteArrayList;
  *   <li><b>软背压（治本）</b>：{@link #throttle()} 在读取端检查<b>堆外用量水位</b>：越过高水位就短暂等待，
  *       回落到低水位或超时再放行 —— 读取变慢 ⇒ 溢写追上来 ⇒ 内存回落，把「内存不够」变成
  *       「读得慢一点」而不是「OOM 挂掉」。</li>
+ *   <li><b>不可溢写预约台账（2026-12-02，显式协调）</b>：HashJoin 的构建表一旦建起来就<b>无法缩小</b>，
+ *       它按构建预算向本类 {@link #reserveNonSpillable(String, long)} 预约节点额度：余量不足时
+ *       <b>有界等待</b>（等别的构建表释放 / 查询结束，默认 1 分钟），超时才响亮失败 —— 而不是
+ *       「每个构建表都合规、合账时谁最后申请谁倒霉」地撞到共享根最后 1KB 抛 Arrow OOM。
+ *       预约上限 = 共享根预算 × {@link #PROP_RESERVE_RATIO}，余量留给可溢写算子 / 交换缓冲。</li>
  * </ol>
  *
- * <p><b>为什么用「用量」而不是「预留」做背压信号</b>：用量是<b>真实占用</b>，溢写/释放会实时把它降下来，
+ * <p><b>为什么 throttle 用「用量」而不是「预留」做背压信号</b>：用量是<b>真实占用</b>，溢写/释放会实时把它降下来，
  * 故等待一定能被解除；若改用「预留额度」，消费者持有预留、生产者排队等待 ⇒ 跨查询循环等待死锁。
- * 这里<b>只按用量</b>、<b>只施加有界等待</b>，从根上避免死锁。</p>
+ * 这里 throttle <b>只按用量</b>、<b>只施加有界等待</b>。预约台账则是另一回事：它等待的是
+ * <b>别的不可溢写预留被归还</b>（构建表关闭 / 查询结束），同样有界（超时失败而不是永久阻塞），
+ * 从根上避免死锁。</p>
  *
  * <p><b>预算 / 水位从系统属性读</b>（{@code dojao.node.direct.bytes} 等）：本类不 import {@code dojao-core}，
  * 由 {@code ResourceConfig} 在类初始化时把派生值回填成系统属性（见 {@code ResourceConfig} 静态块）。
@@ -51,7 +60,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * 靠 {@code root.getChildAllocators()} 的存活集合定期剪除（不依赖 close 钩子，天然无泄漏）。</p>
  *
  * @author jiaxin
- * @version 1.0
+ * @version 1.1
  * @date 2026/10/7
  */
 public final class NodeMemory {
@@ -72,11 +81,29 @@ public final class NodeMemory {
     public static final String PROP_LOW_WATERMARK = "dojao.memory.lowWatermark";
     /** 单次背压最长等待毫秒系统属性，缺省 1000。 */
     public static final String PROP_THROTTLE_MAX_MS = "dojao.memory.throttleMaxMs";
+    /**
+     * 不可溢写预约上限占共享根预算的比例系统属性（(0,1]），缺省 0.8。
+     *
+     * <p>余下的 (1 − ratio) 不参与不可溢写预约，留给可溢写算子（溢写前后的在制缓冲）、交换 / 传输
+     * 与瞬时翻倍峰值 —— 否则「构建表全部合规地把根预约满」时，任何可溢写算子的瞬时分配都会 OOM。</p>
+     */
+    public static final String PROP_RESERVE_RATIO = "dojao.memory.reserveRatio";
+    /**
+     * 预约获得 / 片段准入的最长等待毫秒系统属性，缺省 60000（1 分钟）。
+     *
+     * <p>两处共用：① {@link #reserveNonSpillable(String, long)} 等别的构建表归还额度；
+     * ② {@link #admissionGate()} 等节点堆外用量从高水位回落到低水位。等待有界是刻意的 ——
+     * 永久等待会形成「下游等预约、上游等下游消费」的跨片段环；超时后预约路径<b>响亮失败</b>
+     * （抛 {@link ReservationTimeoutException}），准入路径放行（回到无闸行为，由共享根硬上限兜底）。</p>
+     */
+    public static final String PROP_WAIT_MAX_MS = "dojao.memory.waitMaxMs";
 
     private static final long DEFAULT_BUDGET_BYTES = 2L * 1024 * 1024 * 1024;
     private static final double DEFAULT_HIGH_WATERMARK = 0.85;
     private static final double DEFAULT_LOW_WATERMARK = 0.75;
     private static final long DEFAULT_THROTTLE_MAX_MS = 1000L;
+    private static final double DEFAULT_RESERVE_RATIO = 0.8;
+    private static final long DEFAULT_WAIT_MAX_MS = 60_000L;
 
     private static final long SAMPLE_INTERVAL_MS = 1000L;
 
@@ -92,6 +119,13 @@ public final class NodeMemory {
     private final double highWatermark;
     private final double lowWatermark;
     private final long throttleMaxMs;
+    /** 不可溢写预约上限（= directBudget × reserveRatio）与单次最长等待。 */
+    private final long reserveBudget;
+    private final double reserveRatio;
+    private final long waitMaxMs;
+    /** 当前已授予的不可溢写预约合计（受 {@link #reservationLock} 保护）。 */
+    private long reservedBytes;
+    private final Object reservationLock = new Object();
 
     /** 按类别归组（category → 该类别下全部子分配器 + 峰值）。 */
     private final Map<String, CategoryStat> categories = new ConcurrentHashMap<>();
@@ -102,8 +136,13 @@ public final class NodeMemory {
         this.highWatermark = readDoubleProperty(PROP_HIGH_WATERMARK, DEFAULT_HIGH_WATERMARK);
         this.lowWatermark = readDoubleProperty(PROP_LOW_WATERMARK, DEFAULT_LOW_WATERMARK);
         this.throttleMaxMs = readLongProperty(PROP_THROTTLE_MAX_MS, DEFAULT_THROTTLE_MAX_MS, 0L);
-        log.info("[内存] 节点共享分配器：堆外上限 {}，背压水位 高={} 低={}，单次最长等待 {}ms",
-                formatBytes(directBudget), highWatermark, lowWatermark, throttleMaxMs);
+        this.reserveRatio = readDoubleProperty(PROP_RESERVE_RATIO, DEFAULT_RESERVE_RATIO);
+        this.reserveBudget = Math.max(1L, (long) (directBudget * reserveRatio));
+        this.waitMaxMs = readLongProperty(PROP_WAIT_MAX_MS, DEFAULT_WAIT_MAX_MS, 0L);
+        log.info("[内存] 节点共享分配器：堆外上限 {}，背压水位 高={} 低={}，单次最长等待 {}ms；"
+                        + "不可溢写预约上限 {}（比例 {}，等待上限 {}ms）",
+                formatBytes(directBudget), highWatermark, lowWatermark, throttleMaxMs,
+                formatBytes(reserveBudget), reserveRatio, waitMaxMs);
         startSampler();
     }
 
@@ -167,6 +206,130 @@ public final class NodeMemory {
         return directBudget <= 0 ? 0.0 : (double) root.getAllocatedMemory() / directBudget;
     }
 
+    /** 不可溢写预约上限（字节）= 共享根预算 × {@link #PROP_RESERVE_RATIO}。 */
+    public long reservationBudgetBytes() {
+        return reserveBudget;
+    }
+
+    /** 当前已授予的不可溢写预约合计（字节）。 */
+    public long reservedBytes() {
+        synchronized (reservationLock) {
+            return reservedBytes;
+        }
+    }
+
+    /**
+     * 不可溢写内存预约 —— <b>大块、不可让渡</b>的内存（HashJoin 构建表）在分配前先向节点台账申请额度。
+     *
+     * <p>语义：</p>
+     * <ul>
+     *   <li>已预约合计 + 本次请求 ≤ 预约上限 → 立即授予（零等待）；</li>
+     *   <li>否则<b>有界等待</b>（{@link #PROP_WAIT_MAX_MS}，默认 60s），等其它算子 close 归还预约
+     *       （构建表释放 / 查询结束）；被中断则抛 {@link InterruptedException}（取消路径）；</li>
+     *   <li>超时 → 抛 {@link ReservationTimeoutException}（<b>响亮失败</b>）：该查询失败、节点存活，
+     *       而不是勉强分配、在共享根最后 1KB 处抛 Arrow OOM（谁最后申请谁倒霉）；</li>
+     *   <li>请求量本身超过预约上限（配置异常）→ 立即抛 {@link ReservationTimeoutException}，
+     *       等待不可能成功，文案点名应检查的配置键。</li>
+     * </ul>
+     *
+     * <p>归还：{@link Reservation#close()}（幂等）。务必用 try/finally 或算子的 close 路径归还 ——
+     * 泄漏的预约会长期占用节点额度，后续 join 将排队直至超时。</p>
+     *
+     * @param owner 预约方标识（诊断用，如 {@code HashJoin(...)}）
+     * @param bytes 请求字节数；{@code <= 0} 视为无操作预约
+     */
+    public Reservation reserveNonSpillable(String owner, long bytes) throws InterruptedException {
+        String who = owner == null || owner.isBlank() ? "unnamed" : owner;
+        long requested = Math.max(0L, bytes);
+        if (requested > reserveBudget) {
+            throw new ReservationTimeoutException(String.format(
+                    "不可溢写内存预约即失败：%s 请求 %s，超过预约上限本身 %s"
+                            + "（共享根预算 %s × query.memory.reserveRatio=%s）。"
+                            + "请调大 query.memory.reserveRatio（或 Worker 内存），"
+                            + "或让该 join 改走可溢写算法（query.join.algorithm=sort_merge）",
+                    who, formatBytes(requested), formatBytes(reserveBudget),
+                    formatBytes(directBudget), reserveRatio));
+        }
+        long deadline = System.nanoTime() + waitMaxMs * 1_000_000L;
+        boolean waited = false;
+        synchronized (reservationLock) {
+            while (reservedBytes + requested > reserveBudget) {
+                long remainMs = (deadline - System.nanoTime()) / 1_000_000L;
+                if (remainMs <= 0) {
+                    throw new ReservationTimeoutException(String.format(
+                            "不可溢写内存预约超时：%s 请求 %s，已预约 %s / 上限 %s"
+                                    + "（共享根预算 %s × query.memory.reserveRatio=%s），"
+                                    + "当前堆外实际占用 %s，等待 %dms 仍无额度。"
+                                    + "该查询已失败以避免共享根被吃满触发 Arrow OOM —— "
+                                    + "可调大 query.memory.waitMaxMs / query.memory.reserveRatio / Worker 内存，"
+                                    + "或让该 join 改走可溢写算法（query.join.algorithm=sort_merge）",
+                            who, formatBytes(requested), formatBytes(reservedBytes),
+                            formatBytes(reserveBudget), formatBytes(directBudget), reserveRatio,
+                            formatBytes(allocatedBytes()), waitMaxMs));
+                }
+                if (!waited) {
+                    waited = true;
+                    log.warn("[内存] 不可溢写预约不足：{} 请求 {}，已预约 {}/{}，开始等待（最长 {}ms）",
+                            who, formatBytes(requested), formatBytes(reservedBytes),
+                            formatBytes(reserveBudget), waitMaxMs);
+                }
+                // 有界轮询（release 会 notifyAll 提前唤醒；50ms 上限兜住丢失唤醒的边角）
+                reservationLock.wait(Math.min(50L, Math.max(1L, remainMs)));
+            }
+            reservedBytes += requested;
+        }
+        if (waited) {
+            log.info("[内存] 不可溢写预约获得：{} 请求 {}（等待后获批，已预约 {}/{}）",
+                    who, formatBytes(requested), formatBytes(reservedBytes), formatBytes(reserveBudget));
+        }
+        return new Reservation(who, requested);
+    }
+
+    /** 归还预约额度（由 {@link Reservation#close()} 调用；重复归零保护）。 */
+    private void releaseReservation(long bytes) {
+        if (bytes <= 0) {
+            return;
+        }
+        synchronized (reservationLock) {
+            reservedBytes = Math.max(0L, reservedBytes - bytes);
+            reservationLock.notifyAll();
+        }
+    }
+
+    /** 不可溢写内存预约句柄；{@link #close()} 归还额度（幂等，重复 close 无副作用）。 */
+    public final class Reservation implements AutoCloseable {
+        private final String owner;
+        private final long bytes;
+        private final AtomicBoolean closed = new AtomicBoolean();
+
+        private Reservation(String owner, long bytes) {
+            this.owner = owner;
+            this.bytes = bytes;
+        }
+
+        public String owner() {
+            return owner;
+        }
+
+        public long bytes() {
+            return bytes;
+        }
+
+        @Override
+        public void close() {
+            if (closed.compareAndSet(false, true)) {
+                releaseReservation(bytes);
+            }
+        }
+    }
+
+    /** 预约超时 / 请求量本身超上限 —— 该查询失败，节点存活（文案含可调配置键）。 */
+    public static final class ReservationTimeoutException extends RuntimeException {
+        public ReservationTimeoutException(String message) {
+            super(message);
+        }
+    }
+
     /**
      * 背压闸门 —— <b>只在「即将读取/累积更多数据」的地方调用</b>（扫描读页、溢写算子累积页），
      * 绝不放在溢写 / 释放 / 归并路径上（那些是「把内存还回来」的动作，卡住它们会永久无法解除背压）。
@@ -188,6 +351,42 @@ public final class NodeMemory {
                 return;
             }
         }
+    }
+
+    /**
+     * <b>片段准入水位闸</b> —— 新片段启动前调用（Worker {@code submitFragmentTask}）：节点堆外用量
+     * 吃紧时先不启动，等回落到低水位再放行，避免「上一个查询的构建表还没释放，新片段又带着预算
+     * 进来」把共享根顶到 OOM。
+     *
+     * <p>与 {@link #throttle()} 同为<b>有界等待</b>（{@link #PROP_WAIT_MAX_MS}，默认 60s）：片段是整段
+     * 占用线程、阻塞等上下游的执行单位，无限等待可能形成跨片段等待环。等待超时后<b>放行</b> ——
+     * 回到无闸行为，由共享根硬上限与 {@link #reserveNonSpillable} 兜底；被中断（任务取消）则尽快返回。</p>
+     */
+    public void admissionGate() {
+        if (directUsageRatio() < highWatermark) {
+            return;
+        }
+        log.warn("[内存] 节点堆外用量 {} 超过高水位 {}，新片段准入等待（最长 {}ms；低水位 {} 放行）",
+                formatBytes(allocatedBytes()), highWatermark, waitMaxMs, lowWatermark);
+        long deadline = System.nanoTime() + waitMaxMs * 1_000_000L;
+        while (directUsageRatio() >= lowWatermark) {
+            long remainNs = deadline - System.nanoTime();
+            if (remainNs <= 0) {
+                log.warn("[内存] 片段准入等待超时（用量仍 {}），放行启动",
+                        formatBytes(allocatedBytes()));
+                return;
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                return;
+            }
+            try {
+                Thread.sleep(Math.min(20L, Math.max(1L, remainNs / 1_000_000L)));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        log.info("[内存] 片段准入放行（用量已回落至 {}）", formatBytes(allocatedBytes()));
     }
 
     /** 按类别聚合的快照（用量降序）。监控 UI / 心跳用它细看各消费方占用。 */

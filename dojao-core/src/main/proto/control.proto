@@ -72,6 +72,10 @@ message ResourceSummaryMsg {
   // 累计计数 ⇒ 监控页按相邻采样点差分画带宽；proto3 缺省 0 与旧发送方兼容。
   int64 net_rx_bytes = 18;
   int64 net_tx_bytes = 19;
+  // 不可溢写预约台账（NodeMemory.reserveNonSpillable）：已承诺字节 / 承诺上限。
+  // 规划期用它扣减「在跑查询承诺」；旧 Worker 不带（proto3 缺省 0）⇒ 承诺上限 ≤0 视为未知，不参与封顶。
+  int64 direct_reserved_bytes = 20;
+  int64 direct_reserve_budget_bytes = 21;
 }
 
 // 单个命名分配器类别的用量快照（监控页内存明细）。
