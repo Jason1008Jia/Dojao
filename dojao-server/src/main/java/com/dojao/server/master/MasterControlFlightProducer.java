@@ -100,6 +100,7 @@ public final class MasterControlFlightProducer implements FlightProducer {
     public void doAction(CallContext context, Action action, StreamListener<Result> listener) {
         switch (action.getType()) {
             case FlightActions.EXECUTE_QUERY -> executeQuery(action, listener);
+            case FlightActions.CANCEL_QUERY -> cancelQuery(action, listener);
             case ControlActions.REGISTER -> register(action, listener);
             case ControlActions.HEARTBEAT -> heartbeat(action, listener);
             case ControlActions.UNREGISTER -> unregister(action, listener);
@@ -126,6 +127,19 @@ public final class MasterControlFlightProducer implements FlightProducer {
             listener.onError(CallStatus.INTERNAL
                     .withDescription(String.valueOf(e.getMessage())).toRuntimeException());
         }
+    }
+
+    /**
+     * 客户端取消查询：请求体 = queryId 的 UTF-8 文本，响应体 = "OK"（已受理）/ "NOT_FOUND"
+     * （未知或已收尾）。取消本身 best-effort —— 客户端从不因本响应内容报错。
+     */
+    private void cancelQuery(Action action, StreamListener<Result> listener) {
+        String queryId = new String(action.getBody(), java.nio.charset.StandardCharsets.UTF_8).trim();
+        boolean canceled = QueryManagerRegistry.get().cancel(queryId);
+        log.info("收到取消请求: queryId={}, 命中={}", queryId, canceled);
+        listener.onNext(new Result((canceled ? "OK" : "NOT_FOUND")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        listener.onCompleted();
     }
 
     private void register(Action action, StreamListener<Result> listener) {
@@ -524,6 +538,10 @@ public final class MasterControlFlightProducer implements FlightProducer {
 
     @Override
     public void listActions(CallContext context, StreamListener<ActionType> listener) {
+        listener.onNext(new ActionType(FlightActions.EXECUTE_QUERY,
+                "Client submits SQL query, Master returns results"));
+        listener.onNext(new ActionType(FlightActions.CANCEL_QUERY,
+                "Client cancels a running query by queryId"));
         listener.onCompleted();
     }
 }

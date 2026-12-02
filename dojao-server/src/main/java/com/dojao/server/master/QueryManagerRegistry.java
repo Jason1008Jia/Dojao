@@ -53,6 +53,31 @@ public final class QueryManagerRegistry {
         recent.put(qm.queryId(), qm);
     }
 
+    /**
+     * 按 queryId 取消一条<b>仍在执行</b>的查询（Flight {@code cancel_query} 动作的落点）。
+     *
+     * <p>只认 active 表里处于 {@link QueryState#SUBMITTED} / {@link QueryState#RUNNING} 的查询：
+     * 未知 ID、已收尾（FINISHED / FAILED / CANCELED）一律返回 false —— 客户端对返回 false 完全
+     * 静默（取消是 best-effort，重复取消、取消已完成查询都不该报错）。</p>
+     *
+     * @return true = 本次调用真正下达了取消
+     */
+    public boolean cancel(String queryId) {
+        if (queryId == null) {
+            return false;
+        }
+        QueryManager qm = active.get(queryId);
+        if (qm == null) {
+            return false;
+        }
+        QueryState st = qm.state();
+        if (st != QueryState.SUBMITTED && st != QueryState.RUNNING) {
+            return false;
+        }
+        qm.cancel();
+        return true;
+    }
+
     /** 按 queryId 取查询（先活跃，后最近完成）。 */
     public QueryManager get(String queryId) {
         QueryManager qm = active.get(queryId);

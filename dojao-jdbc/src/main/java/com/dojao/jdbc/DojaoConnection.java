@@ -1,12 +1,16 @@
 package com.dojao.jdbc;
 
 import com.dojao.core.rpc.FlightActions;
+import org.apache.arrow.flight.Action;
 import org.apache.arrow.flight.ActionType;
 import org.apache.arrow.flight.CallOptions;
 import org.apache.arrow.flight.FlightClient;
+import org.apache.arrow.flight.Result;
 import org.apache.arrow.memory.BufferAllocator;
 
+import java.nio.charset.StandardCharsets;
 import java.sql.*;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.Executor;
@@ -23,6 +27,8 @@ public class DojaoConnection implements Connection {
     final BufferAllocator allocator;
     final String url;
     private final Properties clientInfo;
+    private volatile String catalog;
+    private volatile String schema;
     private boolean closed;
 
     DojaoConnection(FlightClient client, BufferAllocator allocator,
@@ -135,11 +141,32 @@ public class DojaoConnection implements Connection {
     public void setClientInfo(String name, String value) { clientInfo.setProperty(name, value); }
 
     // ==================== Catalog / Schema ====================
+    // 只在客户端记录，**不**给服务端发 USE：Master 的 currentCatalog/currentSchema 是全局状态
+    // （USE 影响所有连接），按连接切换会串污染 WebUI / 其他客户端。三段名请用
+    // catalog.schema.table 全限定引用（驱动支持，见 DojaoDatabaseMetaData 能力标志）。
 
-    @Override public String getCatalog() { return null; }
-    @Override public void setCatalog(String catalog) { /* no-op */ }
-    @Override public String getSchema() { return null; }
-    @Override public void setSchema(String schema) { /* no-op */ }
+    @Override public String getCatalog() { return catalog; }
+    @Override public void setCatalog(String catalog) { this.catalog = catalog; }
+    @Override public String getSchema() { return schema; }
+    @Override public void setSchema(String schema) { this.schema = schema; }
+
+    /**
+     * 发送 {@code cancel_query}（best-effort）：请求体 = queryId，响应体 "OK" / "NOT_FOUND"。
+     * 取消方不因通知失败而报错 —— 旧版 Master 未实现该 action / 连接已关闭都静默，
+     * 由结果流关闭时的「后台抽干」兜底解除背压。
+     */
+    void sendCancel(String queryId) {
+        try {
+            Iterator<Result> reply = client.doAction(
+                    new Action(FlightActions.CANCEL_QUERY, queryId.getBytes(StandardCharsets.UTF_8)),
+                    CallOptions.timeout(5, TimeUnit.SECONDS));
+            while (reply.hasNext()) {
+                reply.next();
+            }
+        } catch (Exception ignored) {
+            // best-effort
+        }
+    }
 
     // ==================== Native SQL ====================
 

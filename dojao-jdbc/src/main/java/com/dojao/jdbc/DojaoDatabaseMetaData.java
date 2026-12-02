@@ -97,15 +97,17 @@ public class DojaoDatabaseMetaData implements DatabaseMetaData {
     @Override public boolean supportsANSI92EntryLevelSQL() { return false; }
     @Override public boolean supportsANSI92IntermediateSQL() { return false; }
     @Override public boolean supportsANSI92FullSQL() { return false; }
-    @Override public boolean supportsCatalogsInDataManipulation() { return false; }
-    @Override public boolean supportsSchemasInDataManipulation() { return false; }
-    @Override public boolean supportsCatalogsInTableDefinitions() { return false; }
-    @Override public boolean supportsSchemasInTableDefinitions() { return false; }
+    // 三段名（catalog.schema.table）在查询与建表里都支持：第三方工具据此决定是否生成 /
+    // 展示三层结构（false 会让 DBX 等退化成 catalog → table 两层）。
+    @Override public boolean supportsCatalogsInDataManipulation() { return true; }
+    @Override public boolean supportsSchemasInDataManipulation() { return true; }
+    @Override public boolean supportsCatalogsInTableDefinitions() { return true; }
+    @Override public boolean supportsSchemasInTableDefinitions() { return true; }
     @Override public boolean supportsCatalogsInIndexDefinitions() { return false; }
     @Override public boolean supportsSchemasInIndexDefinitions() { return false; }
     @Override public boolean supportsCatalogsInPrivilegeDefinitions() { return false; }
     @Override public boolean supportsSchemasInPrivilegeDefinitions() { return false; }
-    @Override public boolean supportsCorrelatedSubqueries() { return false; }
+    @Override public boolean supportsCorrelatedSubqueries() { return true; }
     @Override public boolean supportsDataDefinitionAndDataManipulationTransactions() { return false; }
     @Override public boolean supportsDataManipulationTransactionsOnly() { return false; }
     @Override public boolean dataDefinitionCausesTransactionCommit() { return false; }
@@ -130,19 +132,19 @@ public class DojaoDatabaseMetaData implements DatabaseMetaData {
     @Override public boolean supportsPositionedUpdate() { return false; }
     @Override public boolean supportsSelectForUpdate() { return false; }
     @Override public boolean supportsStoredProcedures() { return false; }
-    @Override public boolean supportsSubqueriesInComparisons() { return false; }
-    @Override public boolean supportsSubqueriesInExists() { return false; }
-    @Override public boolean supportsSubqueriesInIns() { return false; }
+    @Override public boolean supportsSubqueriesInComparisons() { return true; }
+    @Override public boolean supportsSubqueriesInExists() { return true; }
+    @Override public boolean supportsSubqueriesInIns() { return true; }
     @Override public boolean supportsSubqueriesInQuantifieds() { return false; }
     @Override public boolean supportsTableCorrelationNames() { return false; }
     @Override public boolean supportsTransactionIsolationLevel(int level) { return false; }
     @Override public boolean supportsTransactions() { return false; }
     @Override public boolean supportsUnion() { return false; }
-    @Override public boolean supportsUnionAll() { return false; }
+    @Override public boolean supportsUnionAll() { return true; }
     @Override public boolean supportsBatchUpdates() { return false; }
-    @Override public boolean supportsOuterJoins() { return false; }
-    @Override public boolean supportsFullOuterJoins() { return false; }
-    @Override public boolean supportsLimitedOuterJoins() { return false; }
+    @Override public boolean supportsOuterJoins() { return true; }
+    @Override public boolean supportsFullOuterJoins() { return true; }
+    @Override public boolean supportsLimitedOuterJoins() { return true; }
     @Override public boolean supportsIntegrityEnhancementFacility() { return false; }
     @Override public boolean isCatalogAtStart() { return true; }
     @Override public boolean supportsResultSetType(int type) { return type == ResultSet.TYPE_FORWARD_ONLY; }

@@ -9,6 +9,9 @@ option java_package = "com.dojao.core.rpc";
 
 message QueryRequest {
     string sql = 1;
+    // 客户端预生成的查询 ID（可选）：提交即知 ID，结果流首块到达之前也能按 ID 取消
+    // （doAction "cancel_query"）。缺失 / 非法时 Master 自动生成 yyyyMMddHHmmss_UUID。
+    string query_id = 2;
 }
 
 message Column {

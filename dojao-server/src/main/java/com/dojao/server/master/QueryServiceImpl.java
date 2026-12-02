@@ -108,7 +108,22 @@ public class QueryServiceImpl {
      */
     public void executeQuery(QueryRequest request, java.util.function.Consumer<QueryResponse> chunkSink)
             throws Exception {
-        executeQuery(QueryManager.newQueryId(), request, chunkSink);
+        executeQuery(resolveQueryId(request), request, chunkSink);
+    }
+
+    /** 客户端自带 queryId 的白名单：字母数字 + {@code _ . -}，≤128 字符（注册表键 / 日志安全）。 */
+    private static final java.util.regex.Pattern CLIENT_QUERY_ID =
+            java.util.regex.Pattern.compile("[0-9A-Za-z_.-]{1,128}");
+
+    /**
+     * 客户端可在 {@code QueryRequest.query_id} 里自带 queryId（JDBC 驱动即如此）：提交即知 ID，
+     * 结果流首块到达之前也能按 ID 取消（{@code cancel_query}）。缺失 / 非法（如带换行会污染日志、
+     * 带奇怪字符会打乱注册表键）→ 退回自动生成的 {@code yyyyMMddHHmmss_UUID}。
+     */
+    private static String resolveQueryId(QueryRequest request) {
+        String id = request.getQueryId();
+        return id != null && CLIENT_QUERY_ID.matcher(id).matches()
+                ? id : QueryManager.newQueryId();
     }
 
     /**

@@ -2,20 +2,30 @@ package com.dojao.jdbc;
 
 import com.dojao.core.rpc.FlightActions;
 import com.dojao.core.rpc.QueryRequest;
-import com.dojao.core.rpc.QueryResponse;
-import com.google.protobuf.InvalidProtocolBufferException;
 import org.apache.arrow.flight.Action;
-import org.apache.arrow.flight.FlightClient;
+import org.apache.arrow.flight.CallOptions;
 import org.apache.arrow.flight.FlightRuntimeException;
 import org.apache.arrow.flight.Result;
 
 import java.sql.*;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.Iterator;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 /**
  * JDBC Statement 实现，通过 Arrow Flight（doAction "execute_query"）将 SQL 发送到 Master。
+ *
+ * <p>结果<b>分块流式</b>消费：{@link DojaoResultSet#next()} 按需拉取下一块（客户端消费速度即
+ * 背压），不再"只读首块就收工"。提前关闭结果集 / {@link #cancel()} 会发 {@code cancel_query}，
+ * 让 Master 停止拉取上游并收尾 —— 否则查询会永远停在 RUNNING。</p>
  */
 public class DojaoStatement implements Statement {
+
+    /** 与 Master 自动生成的 queryId 同构：yyyyMMddHHmmss_UUID（可排序 + 并发唯一）。 */
+    private static final DateTimeFormatter QUERY_ID_TIMESTAMP =
+            DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
 
     final DojaoConnection connection;
     DojaoResultSet currentResultSet;
@@ -23,6 +33,8 @@ public class DojaoStatement implements Statement {
     boolean closed;
     int maxRows;
     int queryTimeout;
+    /** 最近一次执行的 queryId：{@link #cancel()} 按它下发取消（执行前就置好，规划期也能取消）。 */
+    private volatile String activeQueryId;
 
     DojaoStatement(DojaoConnection connection) {
         this.connection = connection;
@@ -33,9 +45,9 @@ public class DojaoStatement implements Statement {
     @Override
     public ResultSet executeQuery(String sql) throws SQLException {
         checkClosed();
-        QueryResponse resp = executeRpc(sql);
         closeCurrentResultSet();
-        currentResultSet = new DojaoResultSet(this, resp);
+        currentResultSet = openQuery(sql);
+        updateCount = -1;
         return currentResultSet;
     }
 
@@ -44,9 +56,9 @@ public class DojaoStatement implements Statement {
     @Override
     public boolean execute(String sql) throws SQLException {
         checkClosed();
-        QueryResponse resp = executeRpc(sql);
         closeCurrentResultSet();
-        currentResultSet = new DojaoResultSet(this, resp);
+        currentResultSet = openQuery(sql);
+        updateCount = -1;
         return true;
     }
 
@@ -100,7 +112,18 @@ public class DojaoStatement implements Statement {
     @Override public void setMaxRows(int max) { this.maxRows = max; }
     @Override public int getQueryTimeout() { return queryTimeout; }
     @Override public void setQueryTimeout(int seconds) { this.queryTimeout = seconds; }
-    @Override public void cancel() { /* Flight doAction 阻塞调用无法中途取消 */ }
+
+    /**
+     * 取消正在执行的查询：发 {@code cancel_query}（best-effort，异常静默）。queryId 在执行入口
+     * 就预先生成并随请求下发，因此规划期（尚无任何结果块）也能取消。
+     */
+    @Override
+    public void cancel() {
+        String queryId = activeQueryId;
+        if (queryId != null) {
+            connection.sendCancel(queryId);
+        }
+    }
     @Override public void setCursorName(String name) { /* no-op */ }
     @Override public void setEscapeProcessing(boolean enable) { /* no-op */ }
     @Override public int getFetchDirection() { return ResultSet.FETCH_FORWARD; }
@@ -135,20 +158,26 @@ public class DojaoStatement implements Statement {
 
     // ==================== Internal ====================
 
-    private QueryResponse executeRpc(String sql) throws SQLException {
+    /**
+     * 提交查询并打开结果流：预生成 queryId（提交即知 ID，可立即取消）+ 首块立即拉回（列头就绪，
+     * 后续块随 {@link ResultSet#next()} 按需拉取）。queryTimeout &gt; 0 时作为整个调用的截止时间。
+     */
+    private DojaoResultSet openQuery(String sql) throws SQLException {
+        String queryId = LocalDateTime.now().format(QUERY_ID_TIMESTAMP) + "_" + UUID.randomUUID();
+        activeQueryId = queryId;
+        QueryRequest request = QueryRequest.newBuilder().setSql(sql).setQueryId(queryId).build();
+        Iterator<Result> chunks;
         try {
-            QueryRequest request = QueryRequest.newBuilder().setSql(sql).build();
-            Iterator<Result> results = connection.client()
-                    .doAction(new Action(FlightActions.EXECUTE_QUERY, request.toByteArray()));
-            if (!results.hasNext()) {
-                throw new SQLException("Master 未返回结果");
-            }
-            return QueryResponse.parseFrom(results.next().getBody());
+            Action action = new Action(FlightActions.EXECUTE_QUERY, request.toByteArray());
+            chunks = queryTimeout > 0
+                    ? connection.client().doAction(action,
+                            CallOptions.timeout(queryTimeout, TimeUnit.SECONDS))
+                    : connection.client().doAction(action);
         } catch (FlightRuntimeException e) {
             throw new SQLException("Query execution failed: " + e.status().description(), e);
-        } catch (InvalidProtocolBufferException e) {
-            throw new RuntimeException(e);
         }
+        DojaoResultStream stream = new DojaoResultStream(connection, chunks, queryId);
+        return new DojaoResultSet(this, stream, maxRows);
     }
 
     void closeCurrentResultSet() {

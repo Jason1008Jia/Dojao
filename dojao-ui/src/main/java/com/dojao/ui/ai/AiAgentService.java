@@ -5,6 +5,8 @@ import com.dojao.ai.AiTool;
 import com.dojao.ai.ReActAgent;
 import com.dojao.ai.ReActListener;
 import com.dojao.common.sql.SqlSplitter;
+import com.dojao.grammar.analyzer.SemanticAnalyzer;
+import com.dojao.grammar.analyzer.exception.SemanticException;
 import com.dojao.metastore.MetaStore;
 import com.dojao.spi.bean.Column;
 import com.dojao.ui.auth.Role;
@@ -35,6 +37,8 @@ import dev.langchain4j.model.chat.request.json.JsonStringSchema;
 import dev.langchain4j.model.openai.OpenAiStreamingChatModel;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -50,9 +54,10 @@ import java.util.stream.Collectors;
 
 /**
  * Dojao 专属的 ReAct Agent 服务 —— 把「通用 ReAct 内核」（{@link ReActAgent}，在 dojao-ai）
- * 与「Dojao 数据能力」拼起来：提供 13 个工具（只读 SQL / DDL / 图表渲染 / 文件导出 / 查目录元数据 /
+ * 与「Dojao 数据能力」拼起来：提供 14 个工具（SQL 校验 / 只读 SQL / DDL / 图表渲染 / 文件导出 / 查目录元数据 /
  * 函数详情 / 集群感知 / 节点日志 / 引擎与查询诊断），
- * 并把「引擎能力边界 + 当前可见的全部函数清单」前置写进系统提示词，每个用户各自隔离。
+ * 并把「引擎能力边界 + 语法规范 + 方言转换速查 + 当前可见的全部函数清单（含签名/说明）」前置写进系统提示词，
+ * 每个用户各自隔离。
  *
  * <p>分层：{@link ReActAgent} 在 dojao-ai，零 dojao-metastore/ui 依赖；本类在 dojao-ui，
  * 注入 {@link QueryMonitor}（SQL 执行）+ {@link MetaStore}（元数据），据当前登录用户（viewer）构造工具。</p>
@@ -151,8 +156,8 @@ public final class AiAgentService {
 
     /** 本服务提供的全部工具名（也是 Skill 绑定工具时的可选项白名单）。 */
     public static final List<String> AVAILABLE_TOOLS = List.of(
-            "execute_sql", "execute_ddl", "render_chart", "export_file", "list_catalogs", "list_tables",
-            "describe_table", "describe_function", "cluster_status", "read_logs",
+            "execute_sql", "check_sql", "execute_ddl", "render_chart", "export_file", "list_catalogs",
+            "list_tables", "describe_table", "describe_function", "cluster_status", "read_logs",
             "list_queries", "query_status", "operator_status");
 
     /**
@@ -217,13 +222,12 @@ public final class AiAgentService {
     private static final int CLUSTER_MODERATE_CPU_PCT = 50;
 
     /**
-     * Dojao SQL 方言约束 —— 随系统提示词一起提交给模型，避免模型按 MySQL/PostgreSQL 习惯写出
-     * 引擎无法解析的 SQL（这类错误占执行失败的多数）。事实来源：{@code dojao-grammar/.../SqlBase.g4}
-     * （语法）与引擎已有语义校验（窗口/HAVING 等）。
+     * Dojao SQL 方言约束文本块 —— <b>已降级为回退常量</b>：语法层知识的主来源是类路径资源
+     * {@value #SQL_REFERENCE_RESOURCE}（含规范参考 + MySQL/ClickHouse 方言转换速查，由
+     * {@code AiGroundingProbeTest} 用真实语义分析器做一致性校验）。本常量只在资源缺失
+     * （如未打包 resources 的 IDE 直跑）时兜底。
      *
-     * <p><b>★维护约定</b>：Dojao SQL 能力发生变化时（新增/修改语法定式、数据类型、内置函数、
-     * 语义校验规则等），应同步更新本段方言描述 —— 否则模型会按旧口径/他方言写 SQL。新增能力
-     * 一般补一条「之前不支持、现在怎么写」的说明即可（与 {@code SqlBase.g4} 对齐）。</p>
+     * <p>维护规范 SQL 知识请改资源文件；本段仅在资源不可用时生效，一般不必同步。</p>
      */
     static final String DOJAO_SQL_DIALECT = """
             Dojao SQL 方言约定（Dojao 是自研分布式引擎，语法与 MySQL / PostgreSQL 不同；请严格按此写，不要照搬其他方言的习惯）：
@@ -263,12 +267,33 @@ public final class AiAgentService {
             - 写完后先按以上方言自查一遍（尤其：引号、LIMIT、CASE、窗口聚合、类型名），确认无误再调用 execute_sql；若报错，按返回的语法 / 校验信息定位改写，不要重复提交同一条错误 SQL。
             """;
 
+    /** 语法层知识资源（classpath）—— 随 jar 打包，内容与 SqlBase.g4 / 引擎语义校验对齐。 */
+    static final String SQL_REFERENCE_RESOURCE = "ai/dojao-sql-reference.md";
+
+    /** 加载后的语法层知识文本（含规范参考 + 方言转换速查）；资源缺失时回退 {@link #DOJAO_SQL_DIALECT}。 */
+    static final String SQL_REFERENCE = loadSqlReference();
+
+    private static String loadSqlReference() {
+        try (InputStream in = AiAgentService.class.getClassLoader().getResourceAsStream(SQL_REFERENCE_RESOURCE)) {
+            if (in != null) {
+                String text = new String(in.readAllBytes(), StandardCharsets.UTF_8).strip();
+                if (!text.isEmpty()) {
+                    return text;
+                }
+            }
+        } catch (IOException ignored) {
+            // 读取失败 → 回退文本块，保证系统提示词不丢语言约束
+        }
+        return DOJAO_SQL_DIALECT;
+    }
+
     /**
      * Dojao 引擎能力 / 边界 —— 随系统提示词一起提交给模型，让它对「Dojao 能干什么、不能干什么」有正确认知，
      * 不必靠反复试探与重试来摸索（省 token、更快出结果）。
      *
      * <p><b>★维护约定</b>：Dojao 引擎能力发生变化（新增/移除算子、连接器、语句类型、事务/存储过程等）时，
-     * 应同步更新本段 —— 与 {@link #DOJAO_SQL_DIALECT}（语法层）互补，本段讲<b>能力层</b>。</p>
+     * 应同步更新本段 —— 与语法层知识（classpath 资源 {@value #SQL_REFERENCE_RESOURCE}，缺失时回退
+     * {@link #DOJAO_SQL_DIALECT}）互补，本段讲<b>能力层</b>。</p>
      */
     static final String DOJAO_CAPABILITIES = """
             Dojao 引擎能力与边界（先建立正确认知，避免无用试探）：
@@ -409,6 +434,9 @@ public final class AiAgentService {
             - describe_function：查看某个函数的详细信息（来源 / 类别 / 实现语言 / 说明）。你能用的函数清单已列在下方「可用 SQL 函数」中。
             - execute_sql：执行一条只读 SQL（SELECT / SHOW / DESCRIBE / EXPLAIN）并返回结果预览。
               需要评估性能（如对比优化前后、判断某条 SQL 是否过慢）时传 includeTiming=true，结果会附带本次执行的引擎墙钟耗时、输出行数与吞吐。
+            - check_sql：只校验不执行（语法 + 语义，毫秒级、零集群占用）。写完 SQL 或翻译其他方言后，
+              **先 check_sql 校验，通过再 execute_sql**；校验报错时按错误信息修改后重新校验，
+              不要反复把错误 SQL 提交执行。
             - execute_ddl：执行一条 DDL 来变更库表结构。第一版可用：`CREATE TABLE ... AS SELECT`（CTAS）、CREATE / DROP CATALOG、
               CREATE / DROP FUNCTION、DROP TABLE、TRUNCATE TABLE；**CREATE TABLE 显式列定义 / CREATE SCHEMA / ALTER TABLE 未实现**，不要生成。
             - render_chart：把一条只读 SQL 的查询结果渲染成网页图表（柱状 / 折线 / 面积 / 饼图 / 散点 / 漏斗 / 矩形树图 / 树图 / 热力图 / 关系图 / 数据集表格），直接显示在回答里。
@@ -511,7 +539,7 @@ public final class AiAgentService {
               若「可用 SQL 函数」里有 md5 / sha2 / hash，可用「按主键分组取摘要」做汇总指纹比对，
               但最终差异仍要落到具体键上。
 
-            """ + "\n\n" + DOJAO_HTTP_API + "\n\n" + DOJAO_SQL_DIALECT + """
+            """ + "\n\n" + DOJAO_HTTP_API + "\n\n" + SQL_REFERENCE + """
 
             输出格式（必须严格遵守）：
             - 最终回答必须是规范的 Markdown（GFM）文本：用 `##` / `###` 标题分段，用有序或无序列表罗列要点，
@@ -732,6 +760,16 @@ public final class AiAgentService {
                         .required("sql").build(),
                 args -> executeSql(arg(args, "sql"), argBoolean(args, "includeTiming"), viewer));
 
+        AiTool checkSql = new AiTool("check_sql",
+                "只校验不执行：检查一条 SQL 的语法与语义（标识符解析 / 列引用 / GROUP BY / HAVING / 窗口约束等）。"
+                        + "不提交执行、不排队、不占集群资源，毫秒级返回。"
+                        + "写完 SQL 或翻译其他方言后，先用它校验通过，再调用 execute_sql；"
+                        + "校验报错时按错误信息修改后重新校验，不要反复把错误 SQL 提交执行。",
+                JsonObjectSchema.builder()
+                        .addStringProperty("sql", "要校验的 SQL（仅校验，不执行）")
+                        .required("sql").build(),
+                args -> checkSql(arg(args, "sql")));
+
         AiTool executeDdl = new AiTool("execute_ddl",
                 "执行一条 DDL，用于变更库表结构。第一版支持：CREATE TABLE ... AS SELECT（CTAS）、"
                         + "CREATE / DROP CATALOG、CREATE / DROP FUNCTION、DROP TABLE、TRUNCATE TABLE。"
@@ -925,7 +963,7 @@ public final class AiAgentService {
                 args -> operatorStatus(arg(args, "queryId"), arg(args, "operator"),
                         argBooleanDefault(args, "tasks", true)));
 
-        return List.of(executeSql, executeDdl, renderChart, exportFile, listCatalogs, listTables,
+        return List.of(executeSql, checkSql, executeDdl, renderChart, exportFile, listCatalogs, listTables,
                 describeTable, describeFunction, clusterStatus, readLogs,
                 listQueries, queryStatus, operatorStatus);
     }
@@ -1055,6 +1093,36 @@ public final class AiAgentService {
             return "只读模式：仅允许 SELECT / WITH / SHOW / DESCRIBE / EXPLAIN，已拒绝执行。";
         }
         return runSql(applyAiRowLimit(sql), viewer, includeTiming);
+    }
+
+    /**
+     * check_sql 工具实现：只做语法 + 语义校验，不提交执行（零排队 / 零集群占用）。
+     *
+     * <p>与 server 端 {@code SqlValidator.validate} 同源 —— 同一个 {@link SemanticAnalyzer}、同一格式的
+     * 错误清单（"Semantic errors (N): ..."）。模型据此「校验 → 修正 → 再校验」，避免
+     * 「提交执行 → 失败 → 重写」的试错循环（浪费 token 与执行资源）。</p>
+     */
+    String checkSql(String sql) {
+        if (sql == null || sql.isBlank()) {
+            return "SQL 为空。";
+        }
+        if (metaStore == null) {
+            return "独立预览模式不支持校验 SQL（未连接集群）。";
+        }
+        String stmt = sql.strip();
+        if (stmt.endsWith(";")) {
+            stmt = stmt.substring(0, stmt.length() - 1).strip();
+        }
+        try {
+            new SemanticAnalyzer(metaStore).analyze(stmt);
+            return "校验通过：语法与语义均无错误，可以执行。";
+        } catch (SemanticException e) {
+            return "校验未通过：\n" + e.getMessage()
+                    + "\n（按错误信息修改后再次 check_sql，不要直接执行或重复提交错误 SQL。）";
+        } catch (RuntimeException e) {
+            return "校验未通过：" + e.getMessage()
+                    + "\n（按错误信息修改后再次 check_sql，不要直接执行或重复提交错误 SQL。）";
+        }
     }
 
     /**
@@ -2022,9 +2090,10 @@ public final class AiAgentService {
      * <p>{@code funcs} 应由调用方提供<b>已按用户隔离</b>的结果（{@code monitor.listFunctions(viewer)}），
      * 本方法不再做权限判断 —— 隔离语义在 server 侧（{@code FunctionManager.definitions(viewer)}）保证。</p>
      *
-     * <p>内置函数按 {@code kind}（scalar / aggregate / window）分组，只列名字（保持紧凑）；自定义 UDF 用
-     * {@link #functionLine} 逐条列出（带实现语言与说明——UDF 名对模型无意义，说明才是关键信号）。
-     * 无任何函数（如独立预览模式）→ 返回空串（不往提示词里塞空段）。</p>
+     * <p>内置函数按 {@code kind}（scalar / aggregate / window）分组，<b>逐条列出「名字：一句说明/签名」</b>
+     * —— 说明来自引擎真实注册表（{@code BuiltinFunctionCatalog.Entry.detail}），让模型看到名字就知道
+     * 参数形态与语义，而不是只知道存在这个名字；自定义 UDF 用 {@link #functionLine} 逐条列出
+     * （带实现语言与说明）。无任何函数（如独立预览模式）→ 返回空串（不往提示词里塞空段）。</p>
      */
     static String buildFunctionCatalog(List<MonitorFunction> funcs) {
         if (funcs == null || funcs.isEmpty()) {
@@ -2067,16 +2136,23 @@ public final class AiAgentService {
      */
     private static final Map<String, String> CATALOG_DISPLAY_NAMES = Map.of("count_distinct", "count(distinct x)");
 
-    /** 追加一组内置函数：{@code - 标签（N）：name1, name2, ...}；空组不追加。 */
+    /**
+     * 追加一组内置函数：{@code - 标签（N）：} 标题行 + 每行 {@code "  - name：说明"}。
+     * 说明为空时只列名字；空组不追加。
+     */
     private static void appendBuiltinGroup(StringBuilder sb, String label, List<MonitorFunction> group) {
         if (group.isEmpty()) {
             return;
         }
-        sb.append("- ").append(label).append("（").append(group.size()).append("）：");
-        sb.append(group.stream().map(f -> CATALOG_DISPLAY_NAMES.getOrDefault(
-                f.name() == null ? "" : f.name().toLowerCase(Locale.ROOT), f.name()))
-                .collect(Collectors.joining(", ")));
-        sb.append('\n');
+        sb.append("- ").append(label).append("（").append(group.size()).append("）：\n");
+        for (MonitorFunction f : group) {
+            String name = f.name() == null ? "" : f.name();
+            sb.append("  - ").append(CATALOG_DISPLAY_NAMES.getOrDefault(name.toLowerCase(Locale.ROOT), name));
+            if (f.detail() != null && !f.detail().isBlank()) {
+                sb.append("：").append(f.detail());
+            }
+            sb.append('\n');
+        }
     }
 
     /**

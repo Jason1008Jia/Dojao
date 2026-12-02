@@ -12,23 +12,38 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * JDBC ResultSet 实现，包装 Flight 返回的 QueryResponse。
+ * JDBC ResultSet 实现，两种模式：
+ *
+ * <ul>
+ *   <li><b>流式</b>（{@link DojaoResultStream}）：executeQuery 的结果，{@link #next()} 按需拉取
+ *       下一块（10 万行/块），客户端消费速度即背压；</li>
+ *   <li><b>物化</b>（{@link QueryResponse}）：元数据合成结果集（{@code JdbcMetadata.resultSet}）。</li>
+ * </ul>
  *
  * <p>前向只读游标，所有值均为 String 类型（来自 protobuf）。</p>
  */
 public class DojaoResultSet implements ResultSet {
 
     private final DojaoStatement statement;
+    /** 物化模式的数据源；与 {@link #stream} 恰好一个非 null。 */
     private final QueryResponse response;
+    /** 流式模式的数据源。 */
+    private final DojaoResultStream stream;
     private final int rowCount;
+    /** 流式模式的行数上限（Statement.maxRows，≤0 = 不限）：到达即关流（取消 + 抽干）。 */
+    private final int maxRows;
     private int currentRow = -1;  // -1 = beforeFirst
+    /** 流式模式：next() 已返回 false（或到达 maxRows 收尾）。 */
+    private boolean afterLast;
     private boolean closed;
     private String lastValue;
 
     DojaoResultSet(DojaoStatement statement, QueryResponse response) {
         this.statement = statement;
         this.response = response;
+        this.stream = null;
         this.rowCount = response.getRowsCount();
+        this.maxRows = 0;
     }
 
     /** 用于元数据构造的合成结果集（无关联 Statement），{@link #getStatement()} 返回 null。 */
@@ -36,13 +51,39 @@ public class DojaoResultSet implements ResultSet {
         this(null, response);
     }
 
-    public QueryResponse getResponse() { return response; }
+    /** 流式结果集：列头来自首块，数据块随 {@link #next()} 拉取。 */
+    DojaoResultSet(DojaoStatement statement, DojaoResultStream stream, int maxRows) {
+        this.statement = statement;
+        this.response = null;
+        this.stream = stream;
+        this.rowCount = -1;
+        this.maxRows = maxRows;
+    }
 
     // ==================== Cursor ====================
 
     @Override
     public boolean next() throws SQLException {
         checkClosed();
+        if (stream != null) {
+            if (afterLast) {
+                return false;
+            }
+            if (maxRows > 0 && currentRow + 1 >= maxRows) {
+                // 到达 Statement.maxRows：剩余结果不再拉取 —— 关流会取消 Master 并后台抽干，
+                // 查询不会因客户端不读而卡在 running。
+                stream.close();
+                afterLast = true;
+                return false;
+            }
+            if (!stream.nextRow()) {
+                afterLast = true;
+                return false;
+            }
+            currentRow++;
+            lastValue = null;
+            return true;
+        }
         if (currentRow + 1 < rowCount) {
             currentRow++;
             return true;
@@ -52,9 +93,19 @@ public class DojaoResultSet implements ResultSet {
 
     @Override public boolean isBeforeFirst() { return currentRow == -1; }
     @Override public boolean isFirst() { return currentRow == 0; }
-    @Override public boolean isLast() { return currentRow == rowCount - 1; }
-    @Override public boolean isAfterLast() { return currentRow >= rowCount; }
-    @Override public int getRow() { return currentRow >= 0 && currentRow < rowCount ? currentRow + 1 : 0; }
+
+    /**
+     * 流式模式恒 false：不阻塞预读下一块就无从知道当前行是否最后一行（{@code next()} 返回
+     * false 才是权威结束信号，客户端本来就按它循环）。
+     */
+    @Override public boolean isLast() { return stream == null && currentRow == rowCount - 1; }
+    @Override public boolean isAfterLast() { return stream != null ? afterLast : currentRow >= rowCount; }
+    @Override public int getRow() {
+        if (stream != null) {
+            return currentRow >= 0 && !afterLast ? currentRow + 1 : 0;
+        }
+        return currentRow >= 0 && currentRow < rowCount ? currentRow + 1 : 0;
+    }
 
     @Override public void beforeFirst() throws SQLException { throw DojaoConnection.notSupported(); }
     @Override public void afterLast() throws SQLException { throw DojaoConnection.notSupported(); }
@@ -76,7 +127,9 @@ public class DojaoResultSet implements ResultSet {
     @Override
     public String getString(int columnIndex) throws SQLException {
         checkPosition();
-        String val = response.getRows(currentRow).getValues(columnIndex - 1);
+        String val = stream != null
+                ? stream.value(columnIndex)
+                : response.getRows(currentRow).getValues(columnIndex - 1);
         lastValue = val;
         return val;
     }
@@ -135,7 +188,7 @@ public class DojaoResultSet implements ResultSet {
 
     @Override
     public int findColumn(String columnLabel) throws SQLException {
-        List<com.dojao.core.rpc.Column> cols = response.getColumnsList();
+        List<com.dojao.core.rpc.Column> cols = columns();
         for (int i = 0; i < cols.size(); i++) {
             if (cols.get(i).getName().equalsIgnoreCase(columnLabel)) {
                 return i + 1; // JDBC is 1-based
@@ -148,13 +201,26 @@ public class DojaoResultSet implements ResultSet {
 
     @Override
     public ResultSetMetaData getMetaData() {
-        return new DojaoResultSetMetaData(response.getColumnsList());
+        return new DojaoResultSetMetaData(columns());
+    }
+
+    private List<com.dojao.core.rpc.Column> columns() {
+        return stream != null ? stream.columns() : response.getColumnsList();
     }
 
     // ==================== Close ====================
 
     @Override
-    public void close() { closed = true; }
+    public void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        if (stream != null) {
+            // 未读完 → 取消 + 后台抽干：Master 端 onNext 的背压必须解除，否则查询永远 running
+            stream.close();
+        }
+    }
 
     @Override public boolean isClosed() { return closed; }
 
@@ -300,7 +366,10 @@ public class DojaoResultSet implements ResultSet {
 
     private void checkPosition() throws SQLException {
         checkClosed();
-        if (currentRow < 0 || currentRow >= rowCount) {
+        boolean valid = stream != null
+                ? currentRow >= 0 && !afterLast
+                : currentRow >= 0 && currentRow < rowCount;
+        if (!valid) {
             throw new SQLException("Invalid cursor position: " + currentRow + ". Call next() first.");
         }
     }

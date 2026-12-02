@@ -29,6 +29,11 @@ import java.util.Map;
  * <b>不要</b>改用 {@code SemanticAnalyzer.AGGREGATE_FUNCTIONS} 之类的「语法白名单」——那里含大量
  * 尚未实现的名字（如 {@code VAR_POP / MEDIAN}），补全会提示出跑不通的函数。</p>
  *
+ * <p><b>detail（一句说明/签名）</b>：注册式标量取 {@code Function#display()}；表达式内置
+ * （{@link ExprBuiltins}）、聚合、窗口的实现没有 display() 链路，统一由 {@link #DETAILS} 补齐。
+ * AI 提示词 / describe_function 依赖 detail 让模型「看到名字就知道怎么用」，新增函数必须同时补
+ * DETAILS（{@code AiGroundingProbeTest} 会断言每条 detail 非空）。</p>
+ *
  * @author jiaxin
  * @date 2026/9/29
  */
@@ -68,6 +73,68 @@ public final class BuiltinFunctionCatalog {
             "collect_list", "collect_set", "array_agg", "collect_map", "map_agg",
             "collect_ordered_list", "arg_max", "arg_min", "max_by", "min_by", "any", "any_value");
 
+    /**
+     * 非注册式内置函数的「一句说明 / 签名」（表达式内置 + 聚合 + 窗口）。
+     *
+     * <p>聚合条目的措辞与 {@code com.dojao.core.function.aggregate.*} 各实现的 {@code display()}
+     * 对齐；别名口径与 {@code SqlTextUtil.canonicalAggregateName}（max_by → arg_max、min_by → arg_min）
+     * 及条件聚合改写（{@code *_if} → CASE）一致。窗口条目只覆盖「聚合之外」的独有函数，
+     * sum/avg/count/min/max 由聚合段先占位。</p>
+     */
+    private static final Map<String, String> DETAILS = Map.ofEntries(
+            // —— 表达式内置（ExprBuiltins）——
+            Map.entry("year", "取年份 year(d)"),
+            Map.entry("month", "取月份 month(d)"),
+            Map.entry("day", "取当月第几天 day(d)"),
+            Map.entry("date", "取日期部分（→ DATE）date(d)"),
+            Map.entry("floor", "向下取整 floor(x)"),
+            Map.entry("ceil", "向上取整 ceil(x)"),
+            Map.entry("ceiling", "向上取整 ceiling(x)（ceil 的别名）"),
+            Map.entry("round", "四舍五入 round(x[, n])（n = 保留小数位）"),
+            Map.entry("abs", "绝对值 abs(x)"),
+            Map.entry("concat", "字符串拼接 concat(a, b, ...)（任一参数 NULL → NULL）"),
+            Map.entry("upper", "转大写 upper(s)"),
+            Map.entry("ucase", "转大写 ucase(s)（upper 的别名）"),
+            Map.entry("lower", "转小写 lower(s)"),
+            Map.entry("lcase", "转小写 lcase(s)（lower 的别名）"),
+            Map.entry("length", "字符串长度 length(s)（数组长度用 size）"),
+            Map.entry("split", "按正则分隔符切分为数组 split(s, regex)"),
+            Map.entry("from_str_to_array", "JSON 数组文本 → 数组 from_str_to_array(s)（非法 JSON / 非数组 → NULL）"),
+            Map.entry("json_array_explode", "JSON 数组文本 + 首层字段名 → 字段值数组 json_array_explode(arr, 'field')"),
+            Map.entry("json_array_explode_with_separator",
+                    "JSON 数组按多个 key 取值并用分隔符拼成字符串数组 json_array_explode_with_separator(arr, sep, '$.k1', ...)"),
+            Map.entry("array_prefix", "数组每元素按分隔符取前 N 段 → 新数组 array_prefix(arr, delim, n)（不足 N 段的元素丢弃）"),
+            Map.entry("size", "数组长度 size(arr)（字符串长度用 length）"),
+            // —— 聚合（与 *AggregateFunction.display() / canonicalAggregateName 对齐）——
+            Map.entry("count", "计数 count(*) / count(col)"),
+            Map.entry("count_distinct", "去重计数 count(distinct x)"),
+            Map.entry("sum", "求和 sum(col)"),
+            Map.entry("avg", "平均值 avg(col)"),
+            Map.entry("min", "最小值 min(col)"),
+            Map.entry("max", "最大值 max(col)"),
+            Map.entry("count_if", "条件计数 count_if(cond)（等价 count(case when cond then 1 end)）"),
+            Map.entry("sum_if", "条件求和 sum_if(value, cond)（cond 为假的行不计入）"),
+            Map.entry("max_if", "条件最大值 max_if(value, cond)"),
+            Map.entry("min_if", "条件最小值 min_if(value, cond)"),
+            Map.entry("collect_list", "把组内非 NULL 值按出现顺序收集为数组 collect_list(col)（array_agg 等价）"),
+            Map.entry("array_agg", "collect_list 的别名 array_agg(col)"),
+            Map.entry("collect_set", "组内非 NULL 值去重收集为数组 collect_set(col)"),
+            Map.entry("collect_map", "组内 (key, value) 对收集为 Map collect_map(k, v)（第三参数 TRUE 时同 key 值追加为数组）"),
+            Map.entry("map_agg", "collect_map 的别名 map_agg(k, v)"),
+            Map.entry("collect_ordered_list", "按 order_key 排序后把 value 收集为数组 collect_ordered_list(value, order_key[, DESC])"),
+            Map.entry("arg_max", "按序取最大 arg_max(value, order_key) —— 组内 order_key 最大的那一行的 value"),
+            Map.entry("arg_min", "按序取最小 arg_min(value, order_key) —— 组内 order_key 最小的那一行的 value"),
+            Map.entry("max_by", "arg_max 的别名 max_by(value, order_key)"),
+            Map.entry("min_by", "arg_min 的别名 min_by(value, order_key)"),
+            Map.entry("any", "任意值 any(col) —— 组内第一个非 NULL 值（全 NULL / 空组 → NULL）"),
+            Map.entry("any_value", "any 的别名 any_value(col)"),
+            // —— 窗口（聚合之外独有；WindowFunctionType 枚举口径）——
+            Map.entry("row_number", "分区内行号（从 1 起）row_number() over (...)"),
+            Map.entry("rank", "排名（并列同名次、跳号，如 1,1,3）rank() over (...)"),
+            Map.entry("dense_rank", "密集排名（并列同名次、不跳号，如 1,1,2）dense_rank() over (...)"),
+            Map.entry("lag", "取前 N 行值 lag(col[, offset[, default]]) over (...)"),
+            Map.entry("lead", "取后 N 行值 lead(col[, offset[, default]]) over (...)"));
+
     private BuiltinFunctionCatalog() {
     }
 
@@ -81,22 +148,25 @@ public final class BuiltinFunctionCatalog {
             try {
                 detail = ScalarFunctionRegistry.resolve(name).display();
             } catch (RuntimeException ignored) {
-                // 未注册（不该发生）→ 仍列出名字，detail 留空
+                // 未注册（不该发生）→ 退回 DETAILS；仍为空则由一致性探针暴露
+            }
+            if (detail == null || detail.isBlank()) {
+                detail = DETAILS.getOrDefault(name, "");
             }
             byName.putIfAbsent(name, new Entry(name, "scalar", detail));
         }
         for (String name : ExprBuiltins.names()) {
-            byName.putIfAbsent(name, new Entry(name, "scalar", ""));
+            byName.putIfAbsent(name, new Entry(name, "scalar", DETAILS.getOrDefault(name, "")));
         }
         for (String name : AGGREGATES) {
-            byName.putIfAbsent(name, new Entry(name, "aggregate", ""));
+            byName.putIfAbsent(name, new Entry(name, "aggregate", DETAILS.getOrDefault(name, "")));
         }
         for (WindowFunctionType t : WindowFunctionType.values()) {
             if (t == WindowFunctionType.AGGREGATE) {
                 continue;   // 自定义聚合占位枚举，非具体函数
             }
             String name = t.name().toLowerCase();
-            byName.putIfAbsent(name, new Entry(name, "window", ""));
+            byName.putIfAbsent(name, new Entry(name, "window", DETAILS.getOrDefault(name, "")));
         }
 
         List<Entry> out = new ArrayList<>(byName.values());
