@@ -1,0 +1,129 @@
+[probe] com.dojao.server.test.WindowArgExprOverJoinProbeTest           pass=6    fail=0     1s
+---- com.dojao.server.test.JoinOnExprKeyProbeTest (exit=1) 尾部输出 ----
+	at com.dojao.core.operator.SpillCompression.<clinit>(SpillCompression.java:39)
+	at com.dojao.core.operator.AbstractSpillableOperator.writeArrowFile(AbstractSpillableOperator.java:1257)
+	at com.dojao.core.operator.MaterializedCteScanOperator$Store.materialize(MaterializedCteScanOperator.java:445)
+	at com.dojao.core.operator.MaterializedCteScanOperator$Store.wirePayloadsLocked(MaterializedCteScanOperator.java:395)
+	at com.dojao.core.operator.MaterializedCteScanOperator$Store.wirePayloads(MaterializedCteScanOperator.java:339)
+	at com.dojao.core.operator.MaterializedCteConnector.planSplits(MaterializedCteConnector.java:128)
+	at com.dojao.core.runtime.master.StageScheduler.planSlices(StageScheduler.java:3664)
+	at com.dojao.core.runtime.master.StageScheduler.planJoinChain(StageScheduler.java:1440)
+	at com.dojao.core.operator.DistributedJoinOperator.dispatchStage(DistributedJoinOperator.java:279)
+	at com.dojao.core.operator.AbstractDistributedOperator.doOpen(AbstractDistributedOperator.java:783)
+	at com.dojao.core.operator.AbstractMeasurableOperator.open(AbstractMeasurableOperator.java:41)
+	at com.dojao.core.operator.ProjectOperator.doOpen(ProjectOperator.java:82)
+	at com.dojao.core.operator.AbstractMeasurableOperator.open(AbstractMeasurableOperator.java:41)
+	at com.dojao.core.operator.AbstractSpillableOperator.doOpen(AbstractSpillableOperator.java:592)
+	at com.dojao.core.operator.AbstractMeasurableOperator.open(AbstractMeasurableOperator.java:41)
+	at com.dojao.server.test.JoinOnExprKeyProbeTest.execute(JoinOnExprKeyProbeTest.java:447)
+	at com.dojao.server.test.JoinOnExprKeyProbeTest.scenario(JoinOnExprKeyProbeTest.java:229)
+	at com.dojao.server.test.JoinOnExprKeyProbeTest.run(JoinOnExprKeyProbeTest.java:139)
+	at com.dojao.server.test.JoinOnExprKeyProbeTest.main(JoinOnExprKeyProbeTest.java:82)
+Caused by: java.lang.ClassNotFoundException: org.apache.arrow.compression.CommonsCompressionFactory
+	at java.base/jdk.internal.loader.BuiltinClassLoader.loadClass(BuiltinClassLoader.java:641)
+	at java.base/jdk.internal.loader.ClassLoaders$AppClassLoader.loadClass(ClassLoaders.java:188)
+	at java.base/java.lang.ClassLoader.loadClass(ClassLoader.java:526)
+	... 19 more
+>>> [ÒçÐ´] ¹Ø±ÕÇåÅÌ£ºÒÑÉ¾³ý 1 ¸öÒçÐ´Ä¿Â¼
+[probe] com.dojao.server.test.JoinOnExprKeyProbeTest                   pass=?    fail=1     2s
+[probe] com.dojao.server.test.DerivedProjectionWideProbeTest           pass=6    fail=0     1s
+[probe] com.dojao.server.test.ColumnRetentionProbeTest                 pass=15   fail=0     1s
+[probe] com.dojao.server.master.ChainedWindowStageSplitProbeTest       pass=24   fail=0     0s
+---- com.dojao.server.test.NestedCteProbeTest (exit=1) 尾部输出 ----
+	at com.dojao.core.operator.HashPartitionOperator.doOpen(HashPartitionOperator.java:330)
+	at com.dojao.core.operator.AbstractMeasurableOperator.open(AbstractMeasurableOperator.java:41)
+	at com.dojao.core.operator.AbstractSpillableOperator.doOpen(AbstractSpillableOperator.java:592)
+	at com.dojao.core.operator.AbstractMeasurableOperator.open(AbstractMeasurableOperator.java:41)
+	at com.dojao.core.operator.SortMergeJoinOperator.doOpen(SortMergeJoinOperator.java:283)
+	at com.dojao.core.operator.AbstractMeasurableOperator.open(AbstractMeasurableOperator.java:41)
+	at com.dojao.core.operator.ColumnAliasOperator.doOpen(ColumnAliasOperator.java:62)
+	at com.dojao.core.operator.AbstractMeasurableOperator.open(AbstractMeasurableOperator.java:41)
+	at com.dojao.core.operator.ProjectOperator.doOpen(ProjectOperator.java:82)
+	at com.dojao.core.operator.AbstractMeasurableOperator.open(AbstractMeasurableOperator.java:41)
+	at com.dojao.core.operator.ProjectOperator.doOpen(ProjectOperator.java:82)
+	at com.dojao.core.operator.AbstractMeasurableOperator.open(AbstractMeasurableOperator.java:41)
+	at com.dojao.core.operator.SinglePartitionOperator.doOpen(SinglePartitionOperator.java:39)
+	at com.dojao.core.operator.AbstractMeasurableOperator.open(AbstractMeasurableOperator.java:41)
+	at com.dojao.core.operator.AbstractSpillableOperator.doOpen(AbstractSpillableOperator.java:592)
+	at com.dojao.core.operator.AbstractMeasurableOperator.open(AbstractMeasurableOperator.java:41)
+	at com.dojao.server.test.NestedCteProbeTest.run(NestedCteProbeTest.java:413)
+	at com.dojao.server.test.NestedCteProbeTest.runBoth(NestedCteProbeTest.java:289)
+	at com.dojao.server.test.NestedCteProbeTest.scenario1_NestedWithSiblingScope(NestedCteProbeTest.java:121)
+	at com.dojao.server.test.NestedCteProbeTest.main(NestedCteProbeTest.java:89)
+Caused by: java.lang.ClassNotFoundException: org.apache.arrow.compression.CommonsCompressionFactory
+	at java.base/jdk.internal.loader.BuiltinClassLoader.loadClass(BuiltinClassLoader.java:641)
+	at java.base/jdk.internal.loader.ClassLoaders$AppClassLoader.loadClass(ClassLoaders.java:188)
+	at java.base/java.lang.ClassLoader.loadClass(ClassLoader.java:526)
+	... 25 more
+[probe] com.dojao.server.test.NestedCteProbeTest                       pass=?    fail=1     1s
+[probe] com.dojao.server.test.ThreeTableAggFoldProbeTest               pass=?    fail=0     1s
+[probe] com.dojao.server.test.MultiWindowGroupDistributedProbeTest     pass=37   fail=0     1s
+[probe] com.dojao.server.test.MultiWindowGroupAggregateDistributedProbeTest pass=6    fail=0     1s
+[probe] com.dojao.server.test.ShuffleStreamGenerationProbeTest         pass=5    fail=0     2s
+[probe] com.dojao.server.test.DistributedDifferentialProbeTest         pass=35   fail=8     3s
+[probe] com.dojao.server.test.CancellationReleaseProbeTest             pass=21   fail=0     1s
+[probe] com.dojao.server.test.WorkerLeafPoolElasticProbeTest           pass=?    fail=0     0s
+[probe] com.dojao.server.test.ScanLivenessProbeTest                    pass=17   fail=0     7s
+[probe] com.dojao.server.test.MiddleStagePoolProbeTest                 pass=?    fail=0     0s
+[probe] com.dojao.server.test.ScanSinkCtasProbeTest                    pass=15   fail=0     1s
+---- com.dojao.server.test.DistributedSinkProjectionProbeTest (exit=1) 尾部输出 ----
+2026-12-01 23:42:01.027 [dojao-worker-task-DS2-8] INFO  c.dojao.server.worker.WorkerManager - Worker DS2 å®æä»»å¡ taskId=query-8270552bcbc0-CW1
+java.lang.NoClassDefFoundError: org/apache/arrow/compression/CommonsCompressionFactory
+	at com.dojao.core.operator.SpillCompression.<clinit>(SpillCompression.java:39)
+2026-12-01 23:42:01.027 [dojao-worker-task-DS1-8] INFO  c.dojao.server.worker.WorkerManager - Worker DS1 å®æä»»å¡ taskId=query-8270552bcbc0-CW2
+	at com.dojao.core.operator.AbstractSpillableOperator.writeArrowFile(AbstractSpillableOperator.java:1257)
+	at com.dojao.core.operator.MaterializedCteScanOperator$Store.materialize(MaterializedCteScanOperator.java:445)
+2026-12-01 23:42:01.027 [dojao-worker-task-DS0-8] INFO  c.dojao.server.worker.WorkerManager - Worker DS0 å®æä»»å¡ taskId=query-8270552bcbc0-CW0
+	at com.dojao.core.operator.MaterializedCteScanOperator$Store.wirePayloadsLocked(MaterializedCteScanOperator.java:395)
+	at com.dojao.core.operator.MaterializedCteScanOperator$Store.wirePayloads(MaterializedCteScanOperator.java:339)
+	at com.dojao.core.operator.MaterializedCteConnector.planSplits(MaterializedCteConnector.java:128)
+	at com.dojao.core.runtime.master.StageScheduler.planSlices(StageScheduler.java:3664)
+	at com.dojao.core.runtime.master.StageScheduler.planJoinSources(StageScheduler.java:1717)
+	at com.dojao.core.runtime.master.StageScheduler.planJoinAggregation(StageScheduler.java:2148)
+	at com.dojao.core.operator.DistributedJoinAggregationOperator.dispatchStage(DistributedJoinAggregationOperator.java:275)
+	at com.dojao.core.operator.AbstractDistributedOperator.doOpen(AbstractDistributedOperator.java:783)
+	at com.dojao.core.operator.AbstractMeasurableOperator.open(AbstractMeasurableOperator.java:41)
+	at com.dojao.server.test.DistributedSinkProjectionProbeTest.runSelect(DistributedSinkProjectionProbeTest.java:679)
+	at com.dojao.server.test.DistributedSinkProjectionProbeTest.run(DistributedSinkProjectionProbeTest.java:381)
+	at com.dojao.server.test.DistributedSinkProjectionProbeTest.main(DistributedSinkProjectionProbeTest.java:81)
+Caused by: java.lang.ClassNotFoundException: org.apache.arrow.compression.CommonsCompressionFactory
+	at java.base/jdk.internal.loader.BuiltinClassLoader.loadClass(BuiltinClassLoader.java:641)
+	at java.base/jdk.internal.loader.ClassLoaders$AppClassLoader.loadClass(ClassLoaders.java:188)
+	at java.base/java.lang.ClassLoader.loadClass(ClassLoader.java:526)
+	... 15 more
+>>> [ÒçÐ´] ¹Ø±ÕÇåÅÌ£ºÒÑÉ¾³ý 1 ¸öÒçÐ´Ä¿Â¼
+[probe] com.dojao.server.test.DistributedSinkProjectionProbeTest       pass=?    fail=1     1s
+[probe] com.dojao.server.test.CteMultiJoinShapeProbeTest               pass=3    fail=0     1s
+[probe] com.dojao.server.test.DerivedOpenLatencyProbeTest              pass=2    fail=4     3s
+[probe] com.dojao.server.test.NestedDerivedPushdownProbeTest           pass=55   fail=1     4s
+[probe] com.dojao.server.test.NestedDerivedChainProbeTest              pass=49   fail=2     3s
+[probe] com.dojao.server.test.RandomJoinGraphDiffProbeTest             pass=1    fail=7     3s
+[probe] com.dojao.server.test.RandomJoinGraphDiffProbeTest             pass=2    fail=6     3s
+[probe] com.dojao.server.test.RandomJoinGraphDiffProbeTest             pass=1    fail=7     3s
+
+================ ProbeRunner 汇总 ================
+  com.dojao.server.test.WindowArgExprOverJoinProbeTest           pass=6    fail=0     1s
+  com.dojao.server.test.JoinOnExprKeyProbeTest                   pass=?    fail=1     2s
+  com.dojao.server.test.DerivedProjectionWideProbeTest           pass=6    fail=0     1s
+  com.dojao.server.test.ColumnRetentionProbeTest                 pass=15   fail=0     1s
+  com.dojao.server.master.ChainedWindowStageSplitProbeTest       pass=24   fail=0     0s
+  com.dojao.server.test.NestedCteProbeTest                       pass=?    fail=1     1s
+  com.dojao.server.test.ThreeTableAggFoldProbeTest               pass=?    fail=0     1s
+  com.dojao.server.test.MultiWindowGroupDistributedProbeTest     pass=37   fail=0     1s
+  com.dojao.server.test.MultiWindowGroupAggregateDistributedProbeTest pass=6    fail=0     1s
+  com.dojao.server.test.ShuffleStreamGenerationProbeTest         pass=5    fail=0     2s
+  com.dojao.server.test.DistributedDifferentialProbeTest         pass=35   fail=8     3s
+  com.dojao.server.test.CancellationReleaseProbeTest             pass=21   fail=0     1s
+  com.dojao.server.test.WorkerLeafPoolElasticProbeTest           pass=?    fail=0     0s
+  com.dojao.server.test.ScanLivenessProbeTest                    pass=17   fail=0     7s
+  com.dojao.server.test.MiddleStagePoolProbeTest                 pass=?    fail=0     0s
+  com.dojao.server.test.ScanSinkCtasProbeTest                    pass=15   fail=0     1s
+  com.dojao.server.test.DistributedSinkProjectionProbeTest       pass=?    fail=1     1s
+  com.dojao.server.test.CteMultiJoinShapeProbeTest               pass=3    fail=0     1s
+  com.dojao.server.test.DerivedOpenLatencyProbeTest              pass=2    fail=4     3s
+  com.dojao.server.test.NestedDerivedPushdownProbeTest           pass=55   fail=1     4s
+  com.dojao.server.test.NestedDerivedChainProbeTest              pass=49   fail=2     3s
+  com.dojao.server.test.RandomJoinGraphDiffProbeTest             pass=1    fail=7     3s
+  com.dojao.server.test.RandomJoinGraphDiffProbeTest             pass=2    fail=6     3s
+  com.dojao.server.test.RandomJoinGraphDiffProbeTest             pass=1    fail=7     3s
+探针 24 个，失败探针 10 个，合计 FAIL 38
