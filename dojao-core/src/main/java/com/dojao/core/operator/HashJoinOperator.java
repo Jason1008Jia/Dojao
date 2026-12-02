@@ -287,7 +287,6 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
         this.rightKeyColumns = rightKeyColumns;
         this.joinType = joinType;
         this.needNullRight = (joinType == JoinType.LEFT || joinType == JoinType.FULL);
-        this.memoryLimit = memoryLimit;
         this.numPartitions = Math.max(1, numPartitions);
         this.buildBudgetPartitions = this.numPartitions;
         this.tagPartitionIds = tagPartitionIds;
@@ -310,9 +309,27 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
         // 并受共享根硬上限约束：build 表超预算时抛 OOM 让该查询失败，而非被内核 OOM-killer 杀进程。
         this.allocator = NodeMemory.shared()
                 .newOperatorAllocator("hashjoin", ResourceConfig.queryDirectLimit());
+        // 计划预算由 Master 按 Master 进程的 slot.memory 规划，本 Worker 的 query.direct.limit 未必
+        // 撑得住（两机 conf 不一致 / Worker 残留旧的内存键）：build+输出都从同一分配器分配，若计划
+        // memoryLimit 高于本地硬上限，build 守卫永远等不到、输出预算公式也失去意义 —— 先撞
+        // Arrow OOM 报一个与 join 无关的错。按 limit/4 封顶（不是 /2）：Arrow 变长向量扩容是 2 次幂
+        // 翻倍，翻倍瞬间需要「旧缓冲 + 新缓冲」双份 —— build 估算 ≤ 1/4 上限时，最坏峰值
+        // ≈ 2×build + 输出 ≤ 3/4 上限，构建守卫（按估算值触发）总是先于分配器硬上限生效。
+        long allocLimit = this.allocator.getLimit();
+        long localCap = (allocLimit > 0 && allocLimit != Long.MAX_VALUE)
+                ? Math.max(1L, allocLimit / 4) : Long.MAX_VALUE;
+        if (memoryLimit > localCap) {
+            System.err.printf("[HashJoin] 计划 memoryLimit %s 超过本地分配器（上限 %s，"
+                            + "query.direct.limit=%s）可支撑的构建预算，按 %s 封顶（上限/4）"
+                            + " —— 通常是 Master 与 Worker 内存配置不一致，请核对两机 conf%n",
+                    formatBytes(memoryLimit), formatBytes(allocLimit),
+                    formatBytes(ResourceConfig.queryDirectLimit()), formatBytes(localCap));
+            memoryLimit = localCap;
+        }
+        this.memoryLimit = memoryLimit;
         // 输出缓冲字节预算：allocator 上限扣掉 build 预算（buildSide 已按 memoryLimit/摊薄桶数 逐桶强制，
         // 总和 ≤ memoryLimit）后按比例留给输出。分配器无上限时不设闸（离线探针）。
-        this.outputByteBudget = computeOutputByteBudget(this.allocator.getLimit());
+        this.outputByteBudget = computeOutputByteBudget(allocLimit);
         // 分区源恒定并行（单机每分区队列 + 后台分发线程；分布式跨机灌入），本算子的执行形态依赖它
         this.partitionRowsOut = new AtomicLong[this.numPartitions];
         this.partitionBytesIn = new AtomicLong[this.numPartitions];

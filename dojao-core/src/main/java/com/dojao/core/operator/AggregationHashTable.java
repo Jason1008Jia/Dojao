@@ -5,23 +5,20 @@ import com.dojao.core.function.aggregate.CollectMapAggregateFunction;
 import com.dojao.core.function.aggregate.CollectOrderedListAggregateFunction;
 import com.dojao.core.function.aggregate.CollectSupport;
 import com.dojao.core.function.aggregate.CountDistinctAggregateFunction;
-import com.dojao.core.function.aggregate.MinMaxSupport;
 import com.dojao.spi.function.AggregateFunction;
+import com.dojao.spi.function.AggregateSpillFunction;
 import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.*;
-import org.apache.arrow.vector.types.FloatingPointPrecision;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.util.Text;
 import org.apache.arrow.vector.util.TransferPair;
 
-import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -48,7 +45,6 @@ import java.util.Set;
 public class AggregationHashTable extends RowHashTable implements Slot {
 
     private static final ArrowType INT64 = new ArrowType.Int(64, true);
-    private static final ArrowType FLOAT64 = new ArrowType.FloatingPoint(FloatingPointPrecision.DOUBLE);
     private static final ArrowType VARCHAR = ArrowType.Utf8.INSTANCE;
 
     private final AggregationSpec[] specs;
@@ -149,7 +145,8 @@ public class AggregationHashTable extends RowHashTable implements Slot {
         this.distinctOrdinalOfSpec = new int[this.specs.length];
         Arrays.fill(this.distinctOrdinalOfSpec, -1);
         for (int i = 0; i < this.specs.length; i++) {
-            if (this.aggregates[i] != null && "count_distinct".equals(this.aggregates[i].functionName())) {
+            if (this.aggregates[i] instanceof AggregateSpillFunction<?> fn
+                    && fn.spillKind() == AggregateSpillFunction.SpillKind.DISTINCT_VALUES) {
                 this.distinctOrdinalOfSpec[i] = dc;
                 ds[dc++] = i;
             }
@@ -484,8 +481,9 @@ public class AggregationHashTable extends RowHashTable implements Slot {
     static ArrowType resultTypeFor(AggregationSpec spec, ArrowType inputType) {
         if (inputType != null && spec.aggregate() != null) {
             String fn = spec.aggregate().functionName();
-            // ANY/ANY_VALUE 与 MIN/MAX 同口径：输出类型 = 输入列类型（溢写状态列也要按此类型写回）
-            if ("min".equals(fn) || "max".equals(fn) || "any".equals(fn)) {
+            // ANY/ANY_VALUE、ARG_MAX/ARG_MIN 与 MIN/MAX 同口径：输出类型 = 输入(值)列类型
+            // （溢写状态列也要按此类型写回）。
+            if ("min".equals(fn) || "max".equals(fn) || "any".equals(fn) || spec.isArgExtremum()) {
                 return inputType;
             }
             // DECIMAL 的 SUM/AVG 输出同族 DECIMAL（精度放宽），避免结果退化为浮点。
@@ -507,6 +505,18 @@ public class AggregationHashTable extends RowHashTable implements Slot {
             return resolvedOutputTypes[si];
         }
         return specs[si].outputArrowType();
+    }
+
+    /**
+     * 第二输入列（arg_max/arg_min 的 orderKey 列）的 Arrow 类型；解析失败（输入尚未到达）时
+     * 回退 UTF8。用于 arg_max / arg_min 溢写状态里 orderKey 列的建列。
+     */
+    private ArrowType orderType(int si) {
+        if (resolvedValueFields != null && si < resolvedValueFields.length
+                && resolvedValueFields[si] != null) {
+            return resolvedValueFields[si].getType();
+        }
+        return ArrowType.Utf8.INSTANCE;
     }
 
     /**
@@ -657,17 +667,26 @@ public class AggregationHashTable extends RowHashTable implements Slot {
     }
 
     /**
-     * 标量聚合的溢写根：每组一行，<b>不含</b> {@code count_distinct} 列。
+     * 标量聚合的溢写根：每组一行，<b>不含</b>逐值流规格（count_distinct / collect_*）的状态。
      *
-     * <p>去重集合按值拆成独立流（{@link #buildDistinctSpillRoot(int)}），与本流键空间一致、
-     * 布局不同，无法共存于「每组一行」的格式里。</p>
+     * <p>逐值流状态按值拆成独立流（{@link #buildDistinctSpillRoot(int)} /
+     * {@link #buildCollectSpillRoot(int)}），与本流键空间一致、布局不同，
+     * 无法共存于「每组一行」的格式里。</p>
      */
     public VectorSchemaRoot buildScalarSpillRoot() {
         return buildSpillRoot(false);
     }
 
+    /**
+     * 状态列形态完全由 {@link AggregateSpillFunction} 声明：标量规格逐列询问
+     * {@link AggregateSpillFunction#spillStateField} / {@link AggregateSpillFunction#spillStateCell}，
+     * 本类不再按函数名开关。
+     *
+     * @param includeValueStreamStates 是否把逐值流规格整组求值成一格（仅调试 / 探针口径；
+     *                                 生产标量流不含它们，走独立逐值流）
+     */
     @SuppressWarnings({"rawtypes", "unchecked"})
-    private VectorSchemaRoot buildSpillRoot(boolean includeDistinct) {
+    private VectorSchemaRoot buildSpillRoot(boolean includeValueStreamStates) {
         List<Field> fields = new ArrayList<>();
         List<FieldVector> vectors = new ArrayList<>();
 
@@ -687,127 +706,35 @@ public class AggregationHashTable extends RowHashTable implements Slot {
         }
 
         for (int si = 0; si < specs.length; si++) {
-            AggregateFunction<?> aggregate = aggregates[si];
+            AggregateSpillFunction fn = requireSpillFunction(si);
             String outName = specs[si].outputColumn();
-            switch (aggregate.functionName()) {
-                case "count", "sum_int64" -> {
-                    // sum_int64 与 count 同为 long[] 状态、BIGINT 输出（二级 COUNT DISTINCT 合并列）
-                    Field f = new Field(outName + "_s0", FieldType.nullable(INT64), null);
-                    BigIntVector bv = new BigIntVector(f, allocator);
-                    bv.allocateNew();
-                    for (int g = 0; g < groupCount; g++) {
-                        long[] state = (long[]) groupStates.get(g)[si];
-                        bv.setSafe(g, state[0]);
-                    }
-                    bv.setValueCount(groupCount);
-                    fields.add(f); vectors.add(bv);
-                }
-                case "sum" -> {
-                    // 状态列类型 = 输出类型：DECIMAL 输入 → Decimal 列（精确），数值 → FLOAT64（旧口径）
-                    Field f = new Field(outName + "_s0", FieldType.nullable(outputType(si)), null);
+            if (fn.spillKind() == AggregateSpillFunction.SpillKind.SCALAR) {
+                // 标量状态列：列数 / 列定义 / 单元格值全部由函数自身声明
+                int cols = fn.spillStateColumns();
+                for (int ci = 0; ci < cols; ci++) {
+                    Field f = fn.spillStateField(ci, outName, outputType(si), orderType(si));
                     FieldVector vec = createVector(f, allocator);
                     vec.allocateNew();
                     for (int g = 0; g < groupCount; g++) {
-                        Object[] state = (Object[]) groupStates.get(g)[si];
-                        setVectorValue(vec, g, state[0]);
+                        setVectorValue(vec, g, fn.spillStateCell(groupStates.get(g)[si], ci));
                     }
                     vec.setValueCount(groupCount);
-                    fields.add(f); vectors.add(vec);
+                    fields.add(f);
+                    vectors.add(vec);
                 }
-                case "min", "max", "any" -> {
-                    // 状态列类型 = 结果列类型：与输入列严格同型（数值保持 INT/FLOAT 原宽度；
-                    // 时间戳 / 日期 / 字符串 / 布尔 / Decimal / 二进制）。溢写回读时按此类型还原。
-                    // ANY 与 MIN/MAX 同为 Object[]{单值} 状态、输出类型 = 输入类型，共用此列格式。
-                    Field f = new Field(outName + "_s0", FieldType.nullable(outputType(si)), null);
-                    FieldVector vec = createVector(f, allocator);
-                    vec.allocateNew();
-                    for (int g = 0; g < groupCount; g++) {
-                        Object[] state = (Object[]) groupStates.get(g)[si];
-                        AbstractSpillableOperator.setVectorValue(vec, g, state[0]);
-                    }
-                    vec.setValueCount(groupCount);
-                    fields.add(f); vectors.add(vec);
+            } else if (includeValueStreamStates) {
+                // 调试 / 探针口径：逐值流规格整组求值成一格（生产路径走独立逐值流，
+                // 每值一行，避免 O(单组值数) 放大）。
+                Field f = outputField(si);
+                FieldVector vec = createVector(f, allocator);
+                vec.allocateNew();
+                AggregateFunction<Object> agg = (AggregateFunction<Object>) aggregates[si];
+                for (int g = 0; g < groupCount; g++) {
+                    setVectorValue(vec, g, agg.evaluate(groupStates.get(g)[si]));
                 }
-                case "avg" -> {
-                    for (int ci = 0; ci < 2; ci++) {
-                        String label = ci == 0 ? "sum" : "cnt";
-                        // sum 列跟随输出类型（DECIMAL → Decimal，数值 → FLOAT64）；cnt 恒 BIGINT
-                        Field f = new Field(outName + "_s" + ci + "_" + label,
-                                FieldType.nullable(ci == 0 ? outputType(si) : INT64), null);
-                        FieldVector vec = createVector(f, allocator);
-                        vec.allocateNew();
-                        for (int g = 0; g < groupCount; g++) {
-                            Object[] state = (Object[]) groupStates.get(g)[si];
-                            setVectorValue(vec, g, state[ci]);
-                        }
-                        vec.setValueCount(groupCount);
-                        fields.add(f); vectors.add(vec);
-                    }
-                }
-                case "count_distinct" -> {
-                    if (!includeDistinct) break;   // 标量流：去重状态走独立逐值流
-                    // 集合状态无处安放为定宽列 → 编码成单列二进制（见 DistinctSet.encode）
-                    Field f = new Field(outName + "_s0", FieldType.nullable(VARCHAR), null);
-                    VarCharVector vv = new VarCharVector(f, allocator);
-                    vv.allocateNew();
-                    for (int g = 0; g < groupCount; g++) {
-                        @SuppressWarnings("unchecked")
-                        Set<Object> state = (Set<Object>) groupStates.get(g)[si];
-                        vv.setSafe(g, CountDistinctAggregateFunction.encode(state));
-                    }
-                    vv.setValueCount(groupCount);
-                    fields.add(f); vectors.add(vv);
-                }
-                case "collect_list", "collect_set" -> {
-                    if (!includeDistinct) break;   // 标量流：collect 状态走独立逐值流
-                    // 仅供「整根溢写」调试 / 探针使用：整组序列化成一格 List 值。
-                    // 生产溢写路径不再走这里（见 buildCollectSpillRoot：每值一行，避免 O(单组值数) 放大）。
-                    Field template = outputField(si);
-                    Field f = new Field(outName + "_s0", template.getFieldType(), template.getChildren());
-                    FieldVector vec = createVector(f, allocator);
-                    vec.allocateNew();
-                    for (int g = 0; g < groupCount; g++) {
-                        Object state = groupStates.get(g)[si];
-                        if (state instanceof Collection<?> c && !c.isEmpty()) {
-                            setVectorValue(vec, g, c);
-                        } else {
-                            setVectorValue(vec, g, null);
-                        }
-                    }
-                    vec.setValueCount(groupCount);
-                    fields.add(f); vectors.add(vec);
-                }
-                case "collect_ordered_list" -> {
-                    if (!includeDistinct) break;   // 标量流：有序 collect 状态走独立逐值流
-                    // 调试 / 探针口径：整组序列化成一格 List 值（已按排序列排好；生产溢写走
-                    // buildOrderedCollectSpillRoot：每值一行，附带排序列）。
-                    Field template = outputField(si);
-                    Field f = new Field(outName + "_s0", template.getFieldType(), template.getChildren());
-                    FieldVector vec = createVector(f, allocator);
-                    vec.allocateNew();
-                    for (int g = 0; g < groupCount; g++) {
-                        Object state = groupStates.get(g)[si];
-                        setVectorValue(vec, g, ((AggregateFunction) aggregate).evaluate(state));
-                    }
-                    vec.setValueCount(groupCount);
-                    fields.add(f); vectors.add(vec);
-                }
-                case "collect_map" -> {
-                    if (!includeDistinct) break;   // 标量流：map 状态走独立逐值流
-                    // 调试 / 探针口径：整组序列化成一格 Map 值（生产溢写走 buildMapCollectSpillRoot）。
-                    Field template = outputField(si);
-                    Field f = new Field(outName + "_s0", template.getFieldType(), template.getChildren());
-                    FieldVector vec = createVector(f, allocator);
-                    vec.allocateNew();
-                    for (int g = 0; g < groupCount; g++) {
-                        Object state = groupStates.get(g)[si];
-                        setVectorValue(vec, g, ((AggregateFunction) aggregate).evaluate(state));
-                    }
-                    vec.setValueCount(groupCount);
-                    fields.add(f); vectors.add(vec);
-                }
-                default -> throw new UnsupportedOperationException(
-                        "Spill not supported for aggregate: " + aggregate.functionName());
+                vec.setValueCount(groupCount);
+                fields.add(f);
+                vectors.add(vec);
             }
         }
 
@@ -818,13 +745,13 @@ public class AggregationHashTable extends RowHashTable implements Slot {
         return buildSortedSpillRoot(true);
     }
 
-    /** 标量流的按键排序溢写根（不含 {@code count_distinct} 列）。 */
+    /** 标量流的按键排序溢写根（不含逐值流规格的状态列）。 */
     public VectorSchemaRoot buildSortedScalarSpillRoot() {
         return buildSortedSpillRoot(false);
     }
 
-    private VectorSchemaRoot buildSortedSpillRoot(boolean includeDistinct) {
-        VectorSchemaRoot unsorted = buildSpillRoot(includeDistinct);
+    private VectorSchemaRoot buildSortedSpillRoot(boolean includeValueStreamStates) {
+        VectorSchemaRoot unsorted = buildSpillRoot(includeValueStreamStates);
         int n = unsorted.getRowCount();
         AbstractSpillableOperator.checkSpillCancelled();
 
@@ -887,14 +814,20 @@ public class AggregationHashTable extends RowHashTable implements Slot {
     @SuppressWarnings({"rawtypes", "unchecked"})
     public VectorSchemaRoot buildDistinctSpillRoot(int ordinal) {
         int si = distinctSpecs[ordinal];
-        int n = 0;
+        AggregateSpillFunction fn = requireSpillFunction(si);
+        long total = 0;
+        Object probe = null;
         for (int g = 0; g < groupCount; g++) {
-            Set<?> set = (Set<?>) groupStates.get(g)[si];
-            if (set != null) n += set.size();
+            Object st = groupStates.get(g)[si];
+            if (st == null) continue;
+            long c = fn.spillValueCount(st);
+            if (c > 0 && probe == null) probe = st;
+            total += c;
         }
-        if (n == 0) return null;
+        if (total == 0) return null;
+        int capacity = (int) Math.min(Integer.MAX_VALUE, total);
 
-        ArrowType valueType = distinctValueArrowType(si);
+        ArrowType valueType = probe == null ? ArrowType.Utf8.INSTANCE : fn.distinctValueType(probe);
         Field valueField = new Field(specs[si].outputColumn() + "_dv",
                 FieldType.nullable(valueType), null);
 
@@ -907,28 +840,31 @@ public class AggregationHashTable extends RowHashTable implements Slot {
             //   不能依赖调用顺序 —— 否则变长键列抛 IndexOutOfBoundsException。
             kv.setValueCount(groupCount);
             FieldVector dst = kv.getField().createVector(allocator);
-            dst.setInitialCapacity(n);
+            dst.setInitialCapacity(capacity);
             dst.allocateNew();
             keyTps.add(kv.makeTransferPair(dst));
             fields.add(kv.getField());
             vectors.add(dst);
         }
         FieldVector valueVec = createVector(valueField, allocator);
-        valueVec.setInitialCapacity(n);
+        valueVec.setInitialCapacity(capacity);
         valueVec.allocateNew();
         fields.add(valueField);
         vectors.add(valueVec);
 
-        int r = 0;
+        // 值序列由函数摊平（每值一行）；写盘缓冲按值计数预分配，实际超出时 setSafe / copyValueSafe 自动扩容
+        int[] r = {0};
         for (int g = 0; g < groupCount; g++) {
-            Set<?> set = (Set<?>) groupStates.get(g)[si];
-            if (set == null || set.isEmpty()) continue;
-            for (Object v : set) {
-                for (TransferPair tp : keyTps) tp.copyValueSafe(g, r);
-                setVectorValue(valueVec, r, v);
-                r++;
-            }
+            final int groupIdx = g;
+            Object st = groupStates.get(g)[si];
+            if (st == null) continue;
+            fn.spillValues(st, (v, second) -> {
+                for (TransferPair tp : keyTps) tp.copyValueSafe(groupIdx, r[0]);
+                setVectorValue(valueVec, r[0], v);
+                r[0]++;
+            });
         }
+        final int n = r[0];
         for (FieldVector v : vectors) v.setValueCount(n);
         VectorSchemaRoot unsorted = new VectorSchemaRoot(fields, vectors, n);
         try {
@@ -981,51 +917,91 @@ public class AggregationHashTable extends RowHashTable implements Slot {
     }
 
     /**
-     * {@code collect_list} / {@code collect_set} 的<b>逐值</b>溢写根：{@code [key..., value]}，
-     * 一个值一行，按<b>键升序</b>排列（稳定排序 ⇒ 同组内仍是累加顺序；collect_set 的「保序」语义不变）。
+     * collect 逐值流规格（{@code collect_list | collect_set | collect_ordered_list | collect_map}）的
+     * <b>逐值</b>溢写根：{@code [key..., value(, second)]}，一个值一行，按<b>键升序</b>排列
+     * （稳定排序 ⇒ 同组内仍是累加顺序；collect_set 的「保序」语义不变）。
      *
      * <p>与 {@link #buildDistinctSpillRoot(int)} 同一思路、少一步「按值排序 + 相邻去重」：
-     * {@code collect_list} 必须保留重复值，且值不需要排序。相比旧格式（整组塞进一格 List），
-     * 溢写恒定 O(槽内行数)、每次 reAlloc 只碰一行 → 低基数分组 + 几百万值时不再把溢写线程拖死。</p>
+     * collect 系列必须保留重复值与组内顺序。值序列由函数自身摊平
+     * （{@link AggregateSpillFunction#spillValues}），第二值列的语义：
+     * {@code collect_ordered_list} = 排序列、{@code collect_map} = map 值。相比旧格式
+     * （整组塞进一格 List），溢写恒定 O(槽内行数)、每次 reAlloc 只碰一行 → 低基数分组 +
+     * 几百万值时不再把溢写线程拖死。</p>
      *
      * @return 该规格的溢写根；本槽位该规格没有任何值时返回 {@code null}（不必写文件）
      */
+    @SuppressWarnings({"rawtypes", "unchecked"})
     public VectorSchemaRoot buildCollectSpillRoot(int ordinal) {
         int si = collectSpecs[ordinal];
-        if (specs[si].isCollectMap()) return buildMapCollectSpillRoot(si);
-        if (specs[si].isOrderedList()) return buildOrderedCollectSpillRoot(si);
-        int n = 0;
+        AggregateSpillFunction fn = requireSpillFunction(si);
+        boolean dual = fn.spillKind().hasSecondValue();
+
+        long total = 0;
         for (int g = 0; g < groupCount; g++) {
             Object st = groupStates.get(g)[si];
-            if (st instanceof Collection<?> c) n += c.size();
+            if (st != null) total += fn.spillValueCount(st);
         }
-        if (n == 0) return null;
+        if (total == 0) return null;
+        int capacity = (int) Math.min(Integer.MAX_VALUE, total);
 
-        // 元素类型取自输入列（outputField 已解析子字段；输入未知时兜底 Utf8）
+        // 值列结构由结果 Field 推导：map<k, v>（追加模式 value = list<元素>）→ [mapKey, mapValue]；
+        // 其余双值流（collect_ordered_list）→ [value, 第二输入列]；单值流 → [value]。
+        String outName = specs[si].outputColumn();
         Field template = outputField(si);
-        Field child = template.getChildren().isEmpty() ? null : template.getChildren().get(0);
-        Field valueField = new Field(specs[si].outputColumn() + "_cv",
-                child != null ? child.getFieldType() : FieldType.nullable(VARCHAR),
-                child != null ? child.getChildren() : null);
+        Field valueField;
+        Field secondField = null;
+        if (template.getType() instanceof ArrowType.Map) {
+            Field entries = template.getChildren().get(0);
+            Field keyChild = entries.getChildren().get(0);
+            Field valueChild = entries.getChildren().get(1);
+            if (specs[si].mapAppend() && valueChild.getType() instanceof ArrowType.List
+                    && !valueChild.getChildren().isEmpty()) {
+                valueChild = valueChild.getChildren().get(0);
+            }
+            valueField = new Field(outName + "_mk",
+                    FieldType.nullable(keyChild.getType()), keyChild.getChildren());
+            secondField = new Field(outName + "_mv",
+                    FieldType.nullable(valueChild.getType()), valueChild.getChildren());
+        } else {
+            Field child = template.getChildren().isEmpty() ? null : template.getChildren().get(0);
+            valueField = new Field(outName + "_cv",
+                    child != null ? child.getFieldType() : FieldType.nullable(VARCHAR),
+                    child != null ? child.getChildren() : null);
+            if (dual) {
+                Field orderField = resolvedValueFields != null ? resolvedValueFields[si] : null;
+                secondField = orderField == null
+                        ? new Field(outName + "_ov", FieldType.nullable(VARCHAR), null)
+                        : new Field(outName + "_ov", FieldType.nullable(orderField.getType()),
+                                orderField.getChildren());
+            }
+        }
 
-        List<Field> fields = new ArrayList<>(keyColumns.size() + 1);
-        List<FieldVector> vectors = new ArrayList<>(keyColumns.size() + 1);
+        List<Field> fields = new ArrayList<>(keyColumns.size() + 2);
+        List<FieldVector> vectors = new ArrayList<>(keyColumns.size() + 2);
         List<TransferPair> keyTps = new ArrayList<>(keyColumns.size());
         for (FieldVector kv : keyVectors) {
             // ★必须先设 valueCount：TransferPair.copyValueSafe 会校验源行号 < valueCount
             kv.setValueCount(groupCount);
             FieldVector dst = kv.getField().createVector(allocator);
-            dst.setInitialCapacity(n);
+            dst.setInitialCapacity(capacity);
             dst.allocateNew();
             keyTps.add(kv.makeTransferPair(dst));
             fields.add(kv.getField());
             vectors.add(dst);
         }
         FieldVector valueVec = createVector(valueField, allocator);
-        valueVec.setInitialCapacity(n);
+        valueVec.setInitialCapacity(capacity);
         valueVec.allocateNew();
         fields.add(valueField);
         vectors.add(valueVec);
+        FieldVector secondVec = null;
+        if (secondField != null) {
+            secondVec = createVector(secondField, allocator);
+            secondVec.setInitialCapacity(capacity);
+            secondVec.allocateNew();
+            fields.add(secondField);
+            vectors.add(secondVec);
+        }
 
         // 键排序（稳定）：只排 group 下标，不碰值；与 buildSortedSpillRoot 的输出键序一致。
         int[] order = new int[groupCount];
@@ -1036,204 +1012,21 @@ public class AggregationHashTable extends RowHashTable implements Slot {
             sortIndices(order, (a, b) -> compareKeyValues(keys[a], keys[b]));
         }
 
-        int r = 0;
+        final FieldVector second = secondVec;
+        int[] r = {0};
         for (int g : order) {
+            final int groupIdx = g;
             Object st = groupStates.get(g)[si];
-            if (!(st instanceof Collection<?> c) || c.isEmpty()) continue;
-            for (Object v : c) {
-                for (TransferPair tp : keyTps) tp.copyValueSafe(g, r);
-                setVectorValue(valueVec, r, CollectSupport.export(v));
-                r++;
-            }
+            if (st == null) continue;
+            fn.spillValues(st, (v, secondValue) -> {
+                for (TransferPair tp : keyTps) tp.copyValueSafe(groupIdx, r[0]);
+                setVectorValue(valueVec, r[0], CollectSupport.export(v));
+                if (second != null) setVectorValue(second, r[0], CollectSupport.export(secondValue));
+                r[0]++;
+            });
         }
-        for (FieldVector v : vectors) v.setValueCount(r);
-        return new VectorSchemaRoot(fields, vectors, r);
-    }
-
-    /**
-     * {@code collect_ordered_list} 的<b>逐值</b>溢写根：{@code [key..., value, orderKey]}，
-     * 每个收集值一行，按键有序（稳定排序 ⇒ 组内保持累加顺序；最终顺序在 evaluate 时按排序列重排）。
-     *
-     * @return 该规格的溢写根；本槽位该规格没有任何值时返回 {@code null}
-     */
-    private VectorSchemaRoot buildOrderedCollectSpillRoot(int si) {
-        int n = 0;
-        for (int g = 0; g < groupCount; g++) {
-            Object st = groupStates.get(g)[si];
-            if (st instanceof CollectOrderedListAggregateFunction.OrderedState os) n += os.size();
-        }
-        if (n == 0) return null;
-
-        Field template = outputField(si);
-        Field child = template.getChildren().isEmpty() ? null : template.getChildren().get(0);
-        String outName = specs[si].outputColumn();
-        Field valueField = new Field(outName + "_cv",
-                child != null ? child.getFieldType() : FieldType.nullable(VARCHAR),
-                child != null ? child.getChildren() : null);
-        Field orderField = resolvedValueFields != null ? resolvedValueFields[si] : null;
-        if (orderField == null) {
-            orderField = new Field(outName + "_ov", FieldType.nullable(VARCHAR), null);
-        } else {
-            orderField = new Field(outName + "_ov", FieldType.nullable(orderField.getType()),
-                    orderField.getChildren());
-        }
-
-        List<Field> fields = new ArrayList<>(keyColumns.size() + 2);
-        List<FieldVector> vectors = new ArrayList<>(keyColumns.size() + 2);
-        List<TransferPair> keyTps = new ArrayList<>(keyColumns.size());
-        for (FieldVector kv : keyVectors) {
-            // ★必须先设 valueCount：TransferPair.copyValueSafe 会校验源行号 < valueCount
-            kv.setValueCount(groupCount);
-            FieldVector dst = kv.getField().createVector(allocator);
-            dst.setInitialCapacity(n);
-            dst.allocateNew();
-            keyTps.add(kv.makeTransferPair(dst));
-            fields.add(kv.getField());
-            vectors.add(dst);
-        }
-        FieldVector valueVec = createVector(valueField, allocator);
-        valueVec.setInitialCapacity(n);
-        valueVec.allocateNew();
-        FieldVector orderVec = createVector(orderField, allocator);
-        orderVec.setInitialCapacity(n);
-        orderVec.allocateNew();
-        fields.add(valueField);
-        fields.add(orderField);
-        vectors.add(valueVec);
-        vectors.add(orderVec);
-
-        // 键排序（稳定）：与其它 collect 流一致，保证 Phase 2 K 路归并按组聚集
-        int[] order = new int[groupCount];
-        for (int g = 0; g < groupCount; g++) order[g] = g;
-        if (!keyColumns.isEmpty() && groupCount > 1) {
-            Object[] keys = new Object[groupCount];
-            for (int g = 0; g < groupCount; g++) keys[g] = extractKey(g);
-            sortIndices(order, (a, b) -> compareKeyValues(keys[a], keys[b]));
-        }
-
-        int r = 0;
-        for (int g : order) {
-            Object st = groupStates.get(g)[si];
-            if (!(st instanceof CollectOrderedListAggregateFunction.OrderedState os)
-                    || os.size() == 0) continue;
-            List<Object> vals = os.values();
-            List<Object> keys = os.orderKeys();
-            for (int i = 0; i < vals.size(); i++) {
-                for (TransferPair tp : keyTps) tp.copyValueSafe(g, r);
-                setVectorValue(valueVec, r, CollectSupport.export(vals.get(i)));
-                setVectorValue(orderVec, r, CollectSupport.export(keys.get(i)));
-                r++;
-            }
-        }
-        for (FieldVector v : vectors) v.setValueCount(r);
-        return new VectorSchemaRoot(fields, vectors, r);
-    }
-
-    /**
-     * {@code collect_map} 的<b>逐值</b>溢写根：{@code [key..., mapKey, mapValue]}，每个 map 条目一行
-     * （追加模式下每个列表元素一行），按键有序（稳定排序 ⇒ 组内保持 map 插入顺序 / 列表顺序）。
-     *
-     * <p>与 collect_list / collect_set 同一思路：溢写恒定 O(槽内条目数)，不把整张 map 塞进一格。</p>
-     *
-     * @return 该规格的溢写根；本槽位该规格没有任何条目时返回 {@code null}
-     */
-    private VectorSchemaRoot buildMapCollectSpillRoot(int si) {
-        boolean append = specs[si].mapAppend();
-        int n = 0;
-        for (int g = 0; g < groupCount; g++) {
-            Object st = groupStates.get(g)[si];
-            if (!(st instanceof CollectMapAggregateFunction.MapState ms)) continue;
-            if (append) {
-                for (Object v : ms.entries().values()) n += ((Collection<?>) v).size();
-            } else {
-                n += ms.mapSize();
-            }
-        }
-        if (n == 0) return null;
-
-        Field template = outputField(si);
-        Field entries = template.getChildren().get(0);
-        Field keyChild = entries.getChildren().get(0);
-        Field valueChild = append
-                ? entries.getChildren().get(1).getChildren().get(0)
-                : entries.getChildren().get(1);
-        String outName = specs[si].outputColumn();
-        Field mapKeyField = new Field(outName + "_mk",
-                FieldType.nullable(keyChild.getType()), keyChild.getChildren());
-        Field mapValueField = new Field(outName + "_mv",
-                FieldType.nullable(valueChild.getType()), valueChild.getChildren());
-
-        List<Field> fields = new ArrayList<>(keyColumns.size() + 2);
-        List<FieldVector> vectors = new ArrayList<>(keyColumns.size() + 2);
-        List<TransferPair> keyTps = new ArrayList<>(keyColumns.size());
-        for (FieldVector kv : keyVectors) {
-            // ★必须先设 valueCount：TransferPair.copyValueSafe 会校验源行号 < valueCount
-            kv.setValueCount(groupCount);
-            FieldVector dst = kv.getField().createVector(allocator);
-            dst.setInitialCapacity(n);
-            dst.allocateNew();
-            keyTps.add(kv.makeTransferPair(dst));
-            fields.add(kv.getField());
-            vectors.add(dst);
-        }
-        FieldVector keyVec = createVector(mapKeyField, allocator);
-        keyVec.setInitialCapacity(n);
-        keyVec.allocateNew();
-        FieldVector valueVec = createVector(mapValueField, allocator);
-        valueVec.setInitialCapacity(n);
-        valueVec.allocateNew();
-        fields.add(mapKeyField);
-        fields.add(mapValueField);
-        vectors.add(keyVec);
-        vectors.add(valueVec);
-
-        // 键排序（稳定）：与其它 collect 流一致，保证 Phase 2 K 路归并按组聚集
-        int[] order = new int[groupCount];
-        for (int g = 0; g < groupCount; g++) order[g] = g;
-        if (!keyColumns.isEmpty() && groupCount > 1) {
-            Object[] keys = new Object[groupCount];
-            for (int g = 0; g < groupCount; g++) keys[g] = extractKey(g);
-            sortIndices(order, (a, b) -> compareKeyValues(keys[a], keys[b]));
-        }
-
-        int r = 0;
-        for (int g : order) {
-            Object st = groupStates.get(g)[si];
-            if (!(st instanceof CollectMapAggregateFunction.MapState ms) || ms.mapSize() == 0) continue;
-            for (java.util.Map.Entry<Object, Object> e : ms.entries().entrySet()) {
-                if (append) {
-                    for (Object elem : (Collection<?>) e.getValue()) {
-                        for (TransferPair tp : keyTps) tp.copyValueSafe(g, r);
-                        setVectorValue(keyVec, r, CollectSupport.export(e.getKey()));
-                        setVectorValue(valueVec, r, CollectSupport.export(elem));
-                        r++;
-                    }
-                } else {
-                    for (TransferPair tp : keyTps) tp.copyValueSafe(g, r);
-                    setVectorValue(keyVec, r, CollectSupport.export(e.getKey()));
-                    setVectorValue(valueVec, r, CollectSupport.export(e.getValue()));
-                    r++;
-                }
-            }
-        }
-        for (FieldVector v : vectors) v.setValueCount(r);
-        return new VectorSchemaRoot(fields, vectors, r);
-    }
-
-    /** 去重值列类型：Long → BIGINT、Double → FLOAT8、其余（String）→ VARCHAR。 */
-    private ArrowType distinctValueArrowType(int si) {
-        for (Object[] states : groupStates) {
-            Object st = states[si];
-            if (!(st instanceof Set<?> set) || set.isEmpty()) continue;
-            for (Object v : set) {
-                if (v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte) {
-                    return INT64;
-                }
-                if (v instanceof Number) return FLOAT64;
-                return VARCHAR;
-            }
-        }
-        return VARCHAR;
+        for (FieldVector v : vectors) v.setValueCount(r[0]);
+        return new VectorSchemaRoot(fields, vectors, r[0]);
     }
 
     /** 读一个单元格的稳定值（变长列复制成 String，避免 ArrowFileReader 复用缓冲后失效）。 */
@@ -1246,8 +1039,8 @@ public class AggregationHashTable extends RowHashTable implements Slot {
     }
 
     /**
-     * 去重值全序（与 {@link #distinctValueArrowType} 的三类一一对应）。
-     * 「相邻相等即重复」依赖此序：同一分组的值按本序升序，重复值必然相邻。
+     * 去重值全序（与 {@link AggregateSpillFunction#distinctValueType} 的三类一一对应：
+     * 整型 / 浮点 / 文本）。「相邻相等即重复」依赖此序：同一分组的值按本序升序，重复值必然相邻。
      */
     static int compareValues(Object a, Object b) {
         if (a == null && b == null) return 0;
@@ -1386,7 +1179,7 @@ public class AggregationHashTable extends RowHashTable implements Slot {
         int colOffset = keyColumns.size();
         int[] stateColCount = new int[specs.length];
         for (int si = 0; si < specs.length; si++)
-            stateColCount[si] = aggregates[si].functionName().equals("avg") ? 2 : 1;
+            stateColCount[si] = specs[si].scalarStateColumns();
 
         int[] spillKeyIdx = new int[keyColumns.size()];
         for (int i = 0; i < spillKeyIdx.length; i++) spillKeyIdx[i] = i;
@@ -1445,96 +1238,33 @@ public class AggregationHashTable extends RowHashTable implements Slot {
         }
     }
 
-    @SuppressWarnings("unchecked")
+    /**
+     * 从标量溢写行读回一个规格的状态：列数 = {@link AggregateSpillFunction#spillStateColumns()}，
+     * 单元格还原交给 {@link AggregateSpillFunction#restoreSpillState}。逐值流规格在标量流里不占列
+     * （{@code columns == 0}）⇒ 空状态。
+     */
+    @SuppressWarnings({"rawtypes", "unchecked"})
     private Object readStateFromSpillCols(VectorSchemaRoot root, int row, int specIdx, int startCol) {
-        return switch (aggregates[specIdx].functionName()) {
-            case "count", "sum_int64" -> {
-                Object val = root.getVector(startCol).getObject(row);
-                long v = val == null ? 0L : ((Number) val).longValue();
-                yield new long[]{v};
-            }
-            case "sum" -> {
-                Object val = root.getVector(startCol).getObject(row);
-                // DECIMAL 列 getObject 返回 BigDecimal ⇒ 保持精确；BIGINT 列返回 Long ⇒ 保持整型
-                // （不能转 double，否则 sum(CAST(x AS BIGINT)) 溢写后回读丢精度）。
-                // ★NULL 状态必须原样保留（空集 / 全 NULL 组）——不能回填 0.0。
-                // ★必须用 if/else 而不是三元表达式：Long 与 double 两支会被数值提升统一成
-                //   Double，整型状态溢写回读后丢失精度（2^53+1 → 2^53）。
-                Object pick;
-                if (val == null) {
-                    pick = null;
-                } else if (val instanceof BigDecimal bd) {
-                    pick = bd;
-                } else if (val instanceof Long || val instanceof Integer
-                        || val instanceof Short || val instanceof Byte) {
-                    pick = ((Number) val).longValue();
-                } else {
-                    pick = ((Number) val).doubleValue();
-                }
-                yield new Object[]{pick};
-            }
-            case "min", "max", "any" -> {
-                // 溢写列类型可以是时间戳 / 日期 / 字符串 / 数值 —— 原样读回再规范化（数值 → Long/Double）。
-                // ANY 与 MIN/MAX 同状态形态：Object[]{单值}。
-                Object val = root.getVector(startCol).getObject(row);
-                yield new Object[]{MinMaxSupport.normalize(val)};
-            }
-            case "avg" -> {
-                Object sumVal = root.getVector(startCol).getObject(row);
-                Object cntVal = root.getVector(startCol + 1).getObject(row);
-                Object sum = sumVal instanceof BigDecimal bd ? bd
-                        : (sumVal == null ? 0.0d : ((Number) sumVal).doubleValue());
-                long cnt = cntVal == null ? 0L : ((Number) cntVal).longValue();
-                yield new Object[]{sum, cnt};
-            }
-            case "count_distinct" -> {
-                VarCharVector vv = (VarCharVector) root.getVector(startCol);
-                yield CountDistinctAggregateFunction.decode(vv.isNull(row) ? null : vv.get(row));
-            }
-            case "collect_list", "collect_set" -> {
-                // List 列一格 = 整组值；NULL（空组 / 全 NULL 组）→ 空状态。
-                Object val = root.getVector(startCol).getObject(row);
-                java.util.Collection<?> vals = val instanceof java.util.Collection<?> c ? c : null;
-                yield CollectSupport.fromValues(aggregates[specIdx].functionName(), vals);
-            }
-            case "collect_ordered_list" -> {
-                // 整根溢写（调试 / 探针）一格 = 已排序的整组值，排序键置 NULL（稳定排序保序）
-                Object val = root.getVector(startCol).getObject(row);
-                java.util.Collection<?> vals = val instanceof java.util.Collection<?> c ? c : null;
-                yield CollectOrderedListAggregateFunction.fromValues(vals);
-            }
-            case "collect_map" -> {
-                // 整根溢写（调试 / 探针）一格 = 整张 map；逐条目流由 HashAggregationOperator 的
-                // collect 通道回读，不走这里。逐条目 replay 走 accumulate，与累加路径同口径。
-                Object st = aggregates[specIdx].createState();
-                FieldVector vec = root.getVector(startCol);
-                if (vec instanceof org.apache.arrow.vector.complex.MapVector map && !map.isNull(row)) {
-                    List<FieldVector> kv = ((org.apache.arrow.vector.complex.StructVector) map.getDataVector())
-                            .getChildrenFromFields();
-                    FieldVector keys = kv.get(0);
-                    FieldVector values = kv.get(1);
-                    boolean append = specs[specIdx].mapAppend();
-                    int start = map.getElementStartIndex(row);
-                    int end = map.getElementEndIndex(row);
-                    for (int i = start; i < end; i++) {
-                        Object k = keys.isNull(i) ? null : keys.getObject(i);
-                        Object v = values.isNull(i) ? null : values.getObject(i);
-                        if (append && v instanceof java.util.Collection<?> vs) {
-                            for (Object elem : vs) {
-                                ((AggregateFunction<Object>) aggregates[specIdx])
-                                        .accumulate(st, new Object[]{k, elem});
-                            }
-                        } else {
-                            ((AggregateFunction<Object>) aggregates[specIdx])
-                                    .accumulate(st, new Object[]{k, v});
-                        }
-                    }
-                }
-                yield st;
-            }
-            default -> throw new UnsupportedOperationException(
-                    "Cannot read state for aggregate: " + aggregates[specIdx].functionName());
-        };
+        AggregateSpillFunction fn = requireSpillFunction(specIdx);
+        int cols = fn.spillStateColumns();
+        if (cols <= 0) return aggregates[specIdx].createState();
+        Object[] cells = new Object[cols];
+        for (int i = 0; i < cols; i++) {
+            cells[i] = root.getVector(startCol + i).getObject(row);
+        }
+        return fn.restoreSpillState(cells);
+    }
+
+    /**
+     * 取规格的溢写契约。系统内建聚合必须实现 {@link AggregateSpillFunction}（溢写是硬性标准）；
+     * 用户 UDF 未实现时保持旧的响亮失败，不静默丢状态。
+     */
+    private AggregateSpillFunction<?> requireSpillFunction(int si) {
+        AggregateFunction<?> aggregate = aggregates[si];
+        if (aggregate instanceof AggregateSpillFunction<?> fn) return fn;
+        String name = aggregate == null ? "collect-evaluate" : aggregate.functionName();
+        throw new UnsupportedOperationException(
+                "聚合函数 [" + name + "] 未实现 AggregateSpillFunction（系统内建聚合的溢写标准），无法溢写");
     }
 
     // ==================== 溢写 & 合并 ====================

@@ -1,6 +1,9 @@
 package com.dojao.core.function.aggregate;
 
-import com.dojao.spi.function.AggregateFunction;
+import com.dojao.spi.function.AggregateSpillFunction;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
 
 /**
  * {@code ARG_MAX(value, order_key)} —— 组内按 {@code order_key} 取<b>最大</b>那一行的 {@code value}。
@@ -19,7 +22,7 @@ import com.dojao.spi.function.AggregateFunction;
  * @author jiaxin
  * @date 2026/11/25
  */
-public final class ArgMaxAggregateFunction implements AggregateFunction<Object[]> {
+public final class ArgMaxAggregateFunction implements AggregateSpillFunction<Object[]> {
 
     public static final ArgMaxAggregateFunction INSTANCE = new ArgMaxAggregateFunction();
 
@@ -67,5 +70,30 @@ public final class ArgMaxAggregateFunction implements AggregateFunction<Object[]
     @Override
     public String display() {
         return "按序取最大：arg_max(value, order_key) —— 组内 order_key 最大的那一行的 value";
+    }
+
+    // ==================== 溢写契约 ====================
+
+    @Override public SpillKind spillKind() { return SpillKind.SCALAR; }
+
+    @Override public int spillStateColumns() { return 2; }
+
+    @Override
+    public Field spillStateField(int index, String outputName,
+                                 ArrowType outputType, ArrowType secondInputType) {
+        // 双列状态：value（类型 = 值列类型，即结果类型） + orderKey（类型 = 排序列类型）
+        return index == 0
+                ? new Field(outputName + "_s0", FieldType.nullable(outputType), null)
+                : new Field(outputName + "_s1",
+                        FieldType.nullable(secondInputType == null ? ArrowType.Utf8.INSTANCE : secondInputType),
+                        null);
+    }
+
+    @Override public Object spillStateCell(Object[] state, int index) { return state[index]; }
+
+    @Override
+    public Object[] restoreSpillState(Object[] cells) {
+        // 回读后还原成 Object[]{value, orderKey} 再走 merge（比较仍用规范化后的 orderKey）
+        return new Object[]{MinMaxSupport.normalize(cells[0]), MinMaxSupport.normalize(cells[1])};
     }
 }

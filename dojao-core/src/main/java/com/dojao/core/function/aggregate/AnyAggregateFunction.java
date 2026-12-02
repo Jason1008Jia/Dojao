@@ -1,6 +1,9 @@
 package com.dojao.core.function.aggregate;
 
-import com.dojao.spi.function.AggregateFunction;
+import com.dojao.spi.function.AggregateSpillFunction;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
 
 /**
  * {@code ANY(value)} / {@code ANY_VALUE(value)} —— 取组内<b>任意一个非 NULL</b> 值。
@@ -18,7 +21,7 @@ import com.dojao.spi.function.AggregateFunction;
  * @author jiaxin
  * @date 2026/11/25
  */
-public final class AnyAggregateFunction implements AggregateFunction<Object[]> {
+public final class AnyAggregateFunction implements AggregateSpillFunction<Object[]> {
 
     public static final AnyAggregateFunction INSTANCE = new AnyAggregateFunction();
 
@@ -60,5 +63,23 @@ public final class AnyAggregateFunction implements AggregateFunction<Object[]> {
     @Override
     public String display() {
         return "任意值：ANY(col) —— 组内第一个非 NULL 值（全 NULL / 空组 → NULL）";
+    }
+
+    // ==================== 溢写契约 ====================
+
+    @Override public SpillKind spillKind() { return SpillKind.SCALAR; }
+
+    @Override
+    public Field spillStateField(int index, String outputName,
+                                 ArrowType outputType, ArrowType secondInputType) {
+        // 与 MIN/MAX 同状态形态、同列格式：状态列与输入(结果)严格同型
+        return new Field(outputName + "_s0", FieldType.nullable(outputType), null);
+    }
+
+    @Override public Object spillStateCell(Object[] state, int index) { return state[0]; }
+
+    @Override
+    public Object[] restoreSpillState(Object[] cells) {
+        return new Object[]{MinMaxSupport.normalize(cells[0])};
     }
 }

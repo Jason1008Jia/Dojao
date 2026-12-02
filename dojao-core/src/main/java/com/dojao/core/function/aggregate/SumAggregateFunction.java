@@ -1,6 +1,9 @@
 package com.dojao.core.function.aggregate;
 
-import com.dojao.spi.function.AggregateFunction;
+import com.dojao.spi.function.AggregateSpillFunction;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
 
 import java.math.BigDecimal;
 
@@ -17,7 +20,7 @@ import java.math.BigDecimal;
  * min/max/avg 一致）。旧实现初值 {@code 0.0d}，导致「该地区本周期没有销售」被报成
  * {@code 0 元}。{@code sum_int64}（count 合并等内部用途）不受影响。</p>
  */
-public class SumAggregateFunction implements AggregateFunction<Object[]> {
+public class SumAggregateFunction implements AggregateSpillFunction<Object[]> {
 
     public static final SumAggregateFunction INSTANCE = new SumAggregateFunction();
 
@@ -97,4 +100,42 @@ public class SumAggregateFunction implements AggregateFunction<Object[]> {
     @Override public String functionName() { return "sum"; }
 
     @Override public String display() { return "求和：数值列累加 SUM(col)"; }
+
+    // ==================== 溢写契约 ====================
+
+    @Override public SpillKind spillKind() { return SpillKind.SCALAR; }
+
+    @Override
+    public Field spillStateField(int index, String outputName,
+                                 ArrowType outputType, ArrowType secondInputType) {
+        // 状态列类型 = 结果类型：DECIMAL 输入 → Decimal 列（精确），数值 → 结果类型（旧口径）
+        return new Field(outputName + "_s0", FieldType.nullable(outputType), null);
+    }
+
+    @Override public Object spillStateCell(Object[] state, int index) { return state[0]; }
+
+    @Override
+    public Object[] restoreSpillState(Object[] cells) {
+        Object val = cells[0];
+        // DECIMAL 列 getObject 返回 BigDecimal ⇒ 保持精确；BIGINT 列返回 Long ⇒ 保持整型
+        // （不能转 double，否则 sum(CAST(x AS BIGINT)) 溢写后回读丢精度）。
+        // ★NULL 状态必须原样保留（空集 / 全 NULL 组）——不能回填 0.0。
+        // ★必须用 if/else 而不是三元表达式：Long 与 double 两支会被数值提升统一成
+        //   Double，整型状态溢写回读后丢失精度（2^53+1 → 2^53）。
+        Object pick;
+        if (val == null) {
+            pick = null;
+        } else if (val instanceof BigDecimal bd) {
+            pick = bd;
+        } else if (isIntegral(val)) {
+            pick = ((Number) val).longValue();
+        } else {
+            pick = ((Number) val).doubleValue();
+        }
+        return new Object[]{pick};
+    }
+
+    private static boolean isIntegral(Object v) {
+        return v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte;
+    }
 }

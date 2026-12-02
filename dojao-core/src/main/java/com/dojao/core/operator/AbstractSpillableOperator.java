@@ -96,6 +96,9 @@ public abstract class AbstractSpillableOperator<S extends Slot>
     /** 同 JVM 内算子实例序号，配合 PID 保证溢写目录跨进程、跨实例唯一。 */
     private static final AtomicLong INSTANCE_SEQUENCE = new AtomicLong();
 
+    /** 已打过「计划预算超本地上限」告警的算子类型（每类只打一次，避免逐实例刷屏）。 */
+    private static final Set<String> BUDGET_CLAMP_WARNED = ConcurrentHashMap.newKeySet();
+
     /**
      * 归并进度 tick（{@link MergeProgress}）：Phase 2 每推进一步自增。心跳线程据此判断「不吐页但仍在
      * 归并」的算子未挂起 —— 否则长归并（远超上游收页结束）会被 Master 结果看门狗误杀。
@@ -236,6 +239,21 @@ public abstract class AbstractSpillableOperator<S extends Slot>
                                         Operator upstream, long memoryLimit, int numPartitions) {
         super(operatorName, operatorType, stages);
         this.upstream = upstream;
+        // 计划预算由 Master 按 Master 进程的 slot.memory 规划，而分配器上限（query.direct.limit）由
+        // 本 Worker 自己的配置决定 —— 两机 conf 不一致时，计划预算会高于本地上限：溢写阈值还在
+        // 更外面，算子先撞 Arrow OOM（报 OOM 但阈值从未触发）。构造时按本地反推上限封顶（配置一致
+        // 时反推值 = 本地 slot ⇒ 无操作），保证阈值/守卫总是先于分配器硬上限生效。
+        long localCap = ResourceConfig.localOperatorBudgetCap();
+        if (memoryLimit > localCap && BUDGET_CLAMP_WARNED.add(operatorType)) {
+            log.warn("[预算] {} 计划 memoryLimit {} 超过本节点可支撑上限 {}（query.direct.limit={}）——"
+                            + "已按本地上限封顶。通常意味着 Master 与 Worker 的内存配置不一致，"
+                            + "请核对两机 conf 的 system.<role>.memory / query.slot.memory / query.direct.limit",
+                    operatorType, formatBytes(memoryLimit), formatBytes(localCap),
+                    formatBytes(ResourceConfig.queryDirectLimit()));
+        }
+        if (memoryLimit > localCap) {
+            memoryLimit = localCap;
+        }
         this.memoryLimit = memoryLimit;
         // 单槽阈值 = 算子预算 × 溢写比例 ÷ 桶数（下限见 computeSlotBytesThreshold）：
         // 本算子同时持有 numPartitions 个分区，每个分区若干个槽 —— 预算得<b>摊到各分区</b>，

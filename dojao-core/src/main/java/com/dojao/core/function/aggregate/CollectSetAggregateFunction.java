@@ -1,6 +1,6 @@
 package com.dojao.core.function.aggregate;
 
-import com.dojao.spi.function.AggregateFunction;
+import com.dojao.spi.function.AggregateSpillFunction;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -19,7 +19,7 @@ import java.util.LinkedHashSet;
  * @author jiaxin
  * @date 2026/11/14
  */
-public class CollectSetAggregateFunction implements AggregateFunction<LinkedHashSet<Object>> {
+public class CollectSetAggregateFunction implements AggregateSpillFunction<LinkedHashSet<Object>> {
 
     public static final CollectSetAggregateFunction INSTANCE = new CollectSetAggregateFunction();
 
@@ -61,5 +61,15 @@ public class CollectSetAggregateFunction implements AggregateFunction<LinkedHash
     @Override
     public String display() {
         return "收集去重集合：把分组内非 NULL 值去重后收集为数组 COLLECT_SET(col)";
+    }
+
+    // ==================== 溢写契约 ====================
+
+    @Override public SpillKind spillKind() { return SpillKind.VALUES; }
+
+    @Override public long spillValueCount(LinkedHashSet<Object> state) { return state.size(); }
+
+    @Override public void spillValues(LinkedHashSet<Object> state, SpillValueConsumer consumer) {
+        for (Object v : state) consumer.accept(v, null);
     }
 }

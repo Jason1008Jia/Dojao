@@ -1,9 +1,12 @@
 package com.dojao.core.function.aggregate;
 
-import com.dojao.spi.function.AggregateFunction;
+import com.dojao.spi.function.AggregateSpillFunction;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
 
 /** COUNT —— State = long[1]。 */
-public class CountAggregateFunction implements AggregateFunction<long[]> {
+public class CountAggregateFunction implements AggregateSpillFunction<long[]> {
 
     public static final CountAggregateFunction INSTANCE = new CountAggregateFunction();
 
@@ -23,4 +26,22 @@ public class CountAggregateFunction implements AggregateFunction<long[]> {
     @Override public String functionName() { return "count"; }
 
     @Override public String display() { return "计数：COUNT(*)/COUNT(col)"; }
+
+    // ==================== 溢写契约 ====================
+
+    @Override public SpillKind spillKind() { return SpillKind.SCALAR; }
+
+    @Override
+    public Field spillStateField(int index, String outputName,
+                                 ArrowType outputType, ArrowType secondInputType) {
+        return new Field(outputName + "_s0", FieldType.nullable(new ArrowType.Int(64, true)), null);
+    }
+
+    @Override public Object spillStateCell(long[] state, int index) { return state[0]; }
+
+    @Override
+    public long[] restoreSpillState(Object[] cells) {
+        Object v = cells[0];
+        return new long[]{v == null ? 0L : ((Number) v).longValue()};
+    }
 }

@@ -1,6 +1,6 @@
 package com.dojao.core.function.aggregate;
 
-import com.dojao.spi.function.AggregateFunction;
+import com.dojao.spi.function.AggregateSpillFunction;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -24,7 +24,7 @@ import java.util.List;
  * @date 2026/11/20
  */
 public record CollectOrderedListAggregateFunction(boolean descending)
-        implements AggregateFunction<CollectOrderedListAggregateFunction.OrderedState> {
+        implements AggregateSpillFunction<CollectOrderedListAggregateFunction.OrderedState> {
 
     public static final CollectOrderedListAggregateFunction ASCENDING =
             new CollectOrderedListAggregateFunction(false);
@@ -101,6 +101,19 @@ public record CollectOrderedListAggregateFunction(boolean descending)
     public String display() {
         return "有序收集：按第二参数列排序后把第一参数列收集为数组 "
                 + "COLLECT_ORDERED_LIST(value, order_key[, FALSE])（第三参数 FALSE / DESC 降序，缺省升序）";
+    }
+
+    // ==================== 溢写契约 ====================
+
+    @Override public SpillKind spillKind() { return SpillKind.VALUE_PAIRS; }
+
+    @Override public long spillValueCount(OrderedState state) { return state.size(); }
+
+    /** 逐值流：[key..., value, orderKey]；排序列为 NULL 的行保留（按最小键参与排序）。 */
+    @Override public void spillValues(OrderedState state, SpillValueConsumer consumer) {
+        for (int i = 0; i < state.size(); i++) {
+            consumer.accept(state.values.get(i), state.orderKeys.get(i));
+        }
     }
 
     /**

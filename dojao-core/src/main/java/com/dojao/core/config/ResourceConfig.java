@@ -227,6 +227,24 @@ public final class ResourceConfig {
      * （{@code TextFileArrowConverter} / {@code JdbcArrowConverter} 的 32MB）同口径。</p>
      */
     public static final String QUERY_SHUFFLE_BATCH_MAX_BYTES = "query.shuffle.batch.maxBytes";
+    /**
+     * 全链路统一的<b>交换 / 传输批</b>字节上界（{@code system.shuffle.exchange.batchBytes}，默认 32MB）。
+     *
+     * <p>口径与系统属性 {@code -Ddojao.operator.batchBytes} <b>等价</b>：配置本键后由
+     * {@link #init()} 静态初始化回填为该属性，引擎内全部读 {@code BatchLimits.batchBytes()} 的
+     * 算子（shuffle 收发缓冲、join / 聚合 / 排序归并的输出页）统一生效。Master 与 Worker 各进程
+     * 读同一份 {@code conf/dojao.conf}（启动器以 {@code -Ddoja.conf} 透传），故为「全链路」同一口径。</p>
+     *
+     * <p>集群资源充沛时可调大（如 {@code 64M / 128M}）：单页更大 ⇒ 每页固定开销被摊薄、吞吐更高；
+     * 代价是单页内存峰值与端到端延迟变大。宽行 / 小内存机器保持默认或调小。</p>
+     *
+     * <p>优先级：{@code -Ddojao.operator.batchBytes}（显式） &gt; 本键（{@code -D} 或文件）
+     * &gt; 内置默认 32MB。</p>
+     */
+    public static final String SYSTEM_SHUFFLE_EXCHANGE_BATCH_BYTES =
+            "system.shuffle.exchange.batchBytes";
+    /** {@link #SYSTEM_SHUFFLE_EXCHANGE_BATCH_BYTES} 等价的底层系统属性（探针据此压小上界验证判别力）。 */
+    public static final String OPERATOR_BATCH_BYTES_PROPERTY = "dojao.operator.batchBytes";
     /** 窗口算子<b>拉取</b>每批 key 数 —— Phase 2 成页回传下游的 key 组数（{@code query.window.spill.fetchPerKeys}）。 */
     public static final String QUERY_WINDOW_SPILL_FETCH_PER_KEYS = "query.window.spill.fetchPerKeys";
     /** 无 ORDER BY 聚合窗口的整分区缓冲上限（字节，{@code query.window.partitionAggBufferBytes}），超限转磁盘溢写。 */
@@ -375,6 +393,8 @@ public final class ResourceConfig {
     public static final long DEFAULT_WINDOW_SPILL_PER_BATCH_BYTES = 16L * 1024 * 1024;
     /** 哈希分发每分区缓冲字节上限默认 16MB（query.shuffle.batch.maxBytes）。 */
     public static final long DEFAULT_SHUFFLE_BATCH_MAX_BYTES = 16L * 1024 * 1024;
+    /** 全链路统一交换 / 传输批字节上界默认 32MB（system.shuffle.exchange.batchBytes）。 */
+    public static final long DEFAULT_SHUFFLE_EXCHANGE_BATCH_BYTES = 32L * 1024 * 1024;
     /** 窗口<b>拉取</b>每批 key 数默认 10000（query.window.spill.fetchPerKeys）。 */
     public static final int DEFAULT_WINDOW_SPILL_FETCH_PER_KEYS = 10000;
     /** 无 ORDER BY 聚合窗口的整分区内存缓冲上限默认 64MB，超过转磁盘溢写。 */
@@ -465,6 +485,7 @@ public final class ResourceConfig {
     static {
         backfillToSystemProperties();
         publishMemoryProperties(false);
+        publishShuffleExchangeBatchBytes();
     }
 
     /**
@@ -492,6 +513,28 @@ public final class ResourceConfig {
      */
     public static void publishMemoryProperties() {
         publishMemoryProperties(false);
+    }
+
+    /**
+     * 把 {@code system.shuffle.exchange.batchBytes} 发布为等价的系统属性
+     * {@link #OPERATOR_BATCH_BYTES_PROPERTY}，供 {@code BatchLimits} 等既有读取点零改动生效。
+     *
+     * <p>显式 {@code -Ddojao.operator.batchBytes} 优先（{@code -D} &gt; 文件）；本键未配置时不发布，
+     * 保持 {@code BatchLimits} 的内置默认（32MB）。支持 {@code 32M / 128M} 等大小写法，
+     * 发布值统一转成字节数（{@code Long.getLong} 只认纯数字 / 十六进制）。</p>
+     */
+    private static void publishShuffleExchangeBatchBytes() {
+        if (PRESET_KEYS.contains(OPERATOR_BATCH_BYTES_PROPERTY)) {
+            return;
+        }
+        String raw = value(SYSTEM_SHUFFLE_EXCHANGE_BATCH_BYTES, null);
+        if (raw == null || raw.isBlank()) {
+            return;
+        }
+        long v = sizeValue(SYSTEM_SHUFFLE_EXCHANGE_BATCH_BYTES, 0L);
+        if (v > 0) {
+            System.setProperty(OPERATOR_BATCH_BYTES_PROPERTY, Long.toString(v));
+        }
     }
 
     private static void publish(String key, String value, boolean ifAbsent) {
@@ -979,6 +1022,28 @@ public final class ResourceConfig {
         return Math.min(Math.max(child, MIN_SLOT_MEMORY_BYTES), nodeDirect);
     }
 
+    /**
+     * 本节点上「计划的 {@code memoryLimit}」可用上限（字节）：由 {@link #queryDirectLimit()} 反推 ——
+     * 按该值规划一个溢写算子的 memoryLimit，其溢写阈值 / join 构建守卫恰能落在本地 Arrow 子分配器
+     * 上限之内。
+     *
+     * <p>为什么需要：{@code memoryLimit} 由 Master 用 <b>Master 进程</b>的
+     * {@link #slotMemoryBytes(Role)} 规划，而算子的分配器上限由 <b>Worker 本地</b>配置
+     * （{@link #queryDirectLimit()}）决定。两机 conf 不一致（或 Worker 残留旧的显式内存键）时，
+     * 计划预算高于本地上限：溢写算子攒到阈值前先撞 Arrow OOM，HashJoin 的构建守卫也在 OOM 外侧
+     * —— 表现为「OOM 但阈值/守卫都没触发」。算子构造时把本地预算封顶到本方法即可对齐（配置一致
+     * 时反推值 = 本地 slot，是无操作）。</p>
+     */
+    public static long localOperatorBudgetCap() {
+        long direct = queryDirectLimit();
+        long child = direct - (16L * 1024 * 1024);
+        if (child <= 0) {
+            return Math.max(1L, direct / 2);
+        }
+        double divisor = SLOT_PIPELINE * spillRatio() * DIRECT_LIMIT_HEADROOM;
+        return Math.max(1L, (long) (child / Math.max(1.0, divisor)));
+    }
+
     /** 溢写触发比例（{@code query.spill.ratio}，(0, 1]）。 */
     public static double spillRatio() {
         double d = doubleValue(QUERY_SPILL_RATIO, DEFAULT_SPILL_RATIO);
@@ -1141,6 +1206,16 @@ public final class ResourceConfig {
     public static long shuffleBatchMaxBytes() {
         long v = sizeValue(QUERY_SHUFFLE_BATCH_MAX_BYTES, DEFAULT_SHUFFLE_BATCH_MAX_BYTES);
         return v > 0 ? v : DEFAULT_SHUFFLE_BATCH_MAX_BYTES;
+    }
+
+    /**
+     * 全链路统一的交换 / 传输批字节上界（{@code system.shuffle.exchange.batchBytes}，字节，默认 32MB）。
+     * 支持 {@code 32M / 128M} 等写法；等价于 {@code -Ddojao.operator.batchBytes}，
+     * 详见 {@link #SYSTEM_SHUFFLE_EXCHANGE_BATCH_BYTES}。
+     */
+    public static long shuffleExchangeBatchBytes() {
+        long v = sizeValue(SYSTEM_SHUFFLE_EXCHANGE_BATCH_BYTES, 0L);
+        return v > 0 ? v : DEFAULT_SHUFFLE_EXCHANGE_BATCH_BYTES;
     }
 
     /** 窗口算子<b>拉取</b>每批 key 数（{@code query.window.spill.fetchPerKeys}，≥ 1，默认 10000）。 */

@@ -3,6 +3,7 @@ package com.dojao.core.operator;
 import com.dojao.common.data.Page;
 import com.dojao.core.config.ResourceConfig;
 import com.dojao.spi.function.AggregateFunction;
+import com.dojao.spi.function.AggregateSpillFunction;
 import com.dojao.spi.function.CollectAggregateFunction;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.*;
@@ -147,8 +148,9 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
             int dc = 0;
             for (int i = 0; i < aggregations.size(); i++) {
                 AggregationSpec spec = aggregations.get(i);
-                if (spec.aggregate() != null
-                        && "count_distinct".equals(spec.aggregate().functionName())) {
+                AggregateSpillFunction<?> spill = spec.spillFunction();
+                if (spill != null
+                        && spill.spillKind() == AggregateSpillFunction.SpillKind.DISTINCT_VALUES) {
                     tmp[dc++] = i;
                     distinctSpecFlag[i] = true;
                 }
@@ -408,7 +410,7 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
 
         int[] stateColCount = new int[aggregations.size()];
         for (int si = 0; si < aggregations.size(); si++) {
-            stateColCount[si] = aggregations.get(si).aggregate().functionName().equals("avg") ? 2 : 1;
+            stateColCount[si] = aggregations.get(si).scalarStateColumns();
         }
 
         // 高基数 GROUP BY 会溢写出成百上千个<b>单批</b>文件：旧实现 loadBatchFromArrow 把每个文件整批
@@ -659,28 +661,17 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
                     }
                     writeKeyToOutput(outVectors, minKey, outRows);
                     // ★归并压缩的产物必须保持「溢写状态列」布局（下游还要按状态读回）：
-                    //   - count_distinct 在标量流里不占列 → 跳过；
-                    //   - avg 占 2 列（sum, cnt）→ 必须写状态而不是 evaluate 后的单值，
-                    //     否则后续聚合列整体错位（旧实现还会写出 outVectors 越界）。
+                    //   逐值流规格在标量流里不占列 → 跳过；多列状态（avg = sum+cnt、
+                    //   arg_* = value+orderKey）必须按 spillStateCell 逐列写状态而不是
+                    //   evaluate 后的单值，否则后续聚合列整体错位。
                     int outCol = keyColumns.size();
                     for (int si = 0; si < aggregations.size(); si++) {
                         if (distinctSpecFlag[si] || collectSpecFlag[si]) continue;
+                        AggregateSpillFunction spillFn = requireSpill(si);
                         Object state = mergedStates[si];
-                        switch (aggregations.get(si).aggregate().functionName()) {
-                            case "avg" -> {
-                                Object[] avgState = (Object[]) state;
-                                setVectorValue(outVectors.get(outCol), outRows, avgState[0]);
-                                setVectorValue(outVectors.get(outCol + 1), outRows, avgState[1]);
-                            }
-                            case "count", "sum_int64" -> {
-                                long[] longs = (long[]) state;
-                                setVectorValue(outVectors.get(outCol), outRows, longs[0]);
-                            }
-                            default -> {
-                                // sum / min / max：Object[]{原始状态值}
-                                Object[] objState = (Object[]) state;
-                                setVectorValue(outVectors.get(outCol), outRows, objState[0]);
-                            }
+                        for (int ci = 0; ci < stateColCount[si]; ci++) {
+                            setVectorValue(outVectors.get(outCol + ci), outRows,
+                                    spillFn.spillStateCell(state, ci));
                         }
                         outCol += stateColCount[si];
                     }
@@ -716,12 +707,13 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
     /**
      * Phase 2 输出列：分组键 + 各聚合结果列。
      *
-     * <p>MIN/MAX 与输入严格同型（数值保持 INT/FLOAT 原宽度；时间戳 / 日期 / 字符串 / 布尔 / Decimal）；
-     * SUM/AVG 的 DECIMAL 状态列是 Decimal —— 都以溢写文件对应状态列的真实类型为准，
-     * 否则输出会退化成 DOUBLE 丢精度 / 给整数带上小数点。</p>
+     * <p>标量聚合（{@link AggregateSpillFunction.SpillKind#SCALAR}）的输出类型<b>一律以溢写文件
+     * 对应状态列的真实类型为准</b>（函数通过 {@link AggregateSpillFunction#spillStateField} 声明：
+     * MIN/MAX 与输入严格同型、SUM/AVG 的 DECIMAL 状态列是 Decimal、COUNT 是 BIGINT）——否则输出会
+     * 退化成 DOUBLE 丢精度 / 给整数带上小数点。无溢写文件时回退按输入列类型推导。</p>
      *
      * @param spillFields   溢写状态行的字段布局（键列 + 状态列），可为 {@code null}（无溢写文件）
-     * @param stateColCount 每个聚合在标量溢写流里占的列数（count_distinct 为 0）
+     * @param stateColCount 每个聚合在标量溢写流里占的列数（逐值流规格为 0）
      */
     private List<Field> buildOutputFields(List<Field> spillFields, int[] stateColCount) {
         List<Field> outFields = new ArrayList<>(groupKeyFields);
@@ -752,29 +744,18 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
                 stateCol += stateColCount[si];
                 continue;
             }
-            ArrowType type = spec.outputArrowType();
-            if (!distinctSpecFlag[si] && (isMinMax(spec) || isSumAvg(spec))) {
-                if (spillFields != null && stateCol < spillFields.size()) {
-                    type = spillFields.get(stateCol).getType();
-                }
+            ArrowType type;
+            if (spillFields != null && stateColCount[si] > 0 && stateCol < spillFields.size()) {
+                type = spillFields.get(stateCol).getType();
+            } else {
+                Field in = spec.inputColumn() == null
+                        ? null : inputSchema.findField(spec.inputColumn());
+                type = spec.outputArrowType(in);
             }
             outFields.add(new Field(spec.outputColumn(), FieldType.nullable(type), null));
             stateCol += stateColCount[si];
         }
         return outFields;
-    }
-
-    private static boolean isMinMax(AggregationSpec spec) {
-        if (spec.aggregate() == null) return false;
-        String fn = spec.aggregate().functionName();
-        return "min".equals(fn) || "max".equals(fn) || "any".equals(fn);
-    }
-
-    /** SUM/AVG 的输出类型可能跟随输入（DECIMAL 输入 → Decimal 列），需以溢写状态列类型为准。 */
-    private static boolean isSumAvg(AggregationSpec spec) {
-        if (spec.aggregate() == null) return false;
-        String fn = spec.aggregate().functionName();
-        return "sum".equals(fn) || "avg".equals(fn);
     }
 
     /** 分配一个输出批的向量组（初始容量 = 单批 key 数）。 */
@@ -802,8 +783,8 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
     private void mergeSpillRow(VectorSchemaRoot root, int row, Object[] mergedStates, int[] stateColCount) {
         int col = keyColumns.size();
         for (int si = 0; si < aggregations.size(); si++) {
-            if (distinctSpecFlag[si] || collectSpecFlag[si]) continue;   // 标量流不含 count_distinct / collect 列
-            Object otherState = readStateFromSpillCols(root, row, aggregations.get(si), col);
+            if (distinctSpecFlag[si] || collectSpecFlag[si]) continue;   // 标量流不含逐值流规格的列
+            Object otherState = readStateFromSpillCols(root, row, si, col);
             AggregateFunction<Object> fn = (AggregateFunction<Object>) aggregations.get(si).aggregate();
             fn.merge(mergedStates[si], otherState);
             col += stateColCount[si];
@@ -859,7 +840,7 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
         int[] stateColCount = new int[aggregations.size()];
         for (int si = 0; si < aggregations.size(); si++) {
             stateColCount[si] = (distinctSpecFlag[si] || collectSpecFlag[si]) ? 0
-                    : (aggregations.get(si).aggregate().functionName().equals("avg") ? 2 : 1);
+                    : aggregations.get(si).scalarStateColumns();
         }
 
         // 2) 标量流（键 + 标量状态）同样做内存有界的多轮归并压缩 + 流式游标。此前只把「去重值流」
@@ -1041,7 +1022,7 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
         int col = keyColumns.size();
         for (int si = 0; si < aggregations.size(); si++) {
             if (distinctSpecFlag[si] || collectSpecFlag[si]) continue;
-            Object otherState = readStateFromSpillCols(root, row, aggregations.get(si), col);
+            Object otherState = readStateFromSpillCols(root, row, si, col);
             AggregateFunction<Object> fn = (AggregateFunction<Object>) aggregations.get(si).aggregate();
             fn.merge(mergedStates[si], otherState);
             col += stateColCount[si];
@@ -1059,7 +1040,7 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
         AggregationSpec spec = aggregations.get(run.specIndex());
         AggregateFunction<Object> fn = (AggregateFunction<Object>) spec.aggregate();
         Object state = mergedStates[run.specIndex()];
-        if (spec.isCollectMap() || spec.isOrderedList()) {
+        if (requireSpill(run.specIndex()).spillKind().hasSecondValue()) {
             // 双值列流：[key..., value, 第二值]（collect_map 的 mapValue / 有序列表的排序键）
             while (run.valid() && keysEqual(run.key(), key)) {
                 fn.accumulate(state, new Object[]{run.value(), run.value2()});
@@ -1581,8 +1562,7 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
             this.reader = SpillCompression.reader(channel, allocator);
             this.blocks = reader.getRecordBlocks();
             this.valueCol = keyColumns.size();
-            AggregationSpec spec = HashAggregationOperator.this.aggregations.get(specIndex);
-            this.dualValueMode = spec.isCollectMap() || spec.isOrderedList();
+            this.dualValueMode = requireSpill(specIndex).spillKind().hasSecondValue();
             if (loadNextBlock()) positionAtCurrentRow();
             else valid = false;
         }
@@ -1967,58 +1947,33 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
 
     // ==================== 内部工具 ====================
 
-    @SuppressWarnings("unchecked")
-    private Object readStateFromSpillCols(VectorSchemaRoot root, int row,
-                                           AggregationSpec spec, int startCol) {
-        return switch (spec.aggregate().functionName()) {
-            case "count", "sum_int64" -> {
-                Object val = root.getVector(startCol).getObject(row);
-                long v = val == null ? 0L : ((Number) val).longValue();
-                yield new long[]{v};
-            }
-            case "sum" -> {
-                Object val = root.getVector(startCol).getObject(row);
-                // DECIMAL 状态列 getObject → BigDecimal（精确）；BIGINT 状态列 → Long（整型精确）；
-                // 浮点状态列 → double（旧口径）。
-                // ★NULL 状态原样保留（空集 / 全 NULL 组），不能回填 0.0。
-                // ★必须用 if/else 而不是三元表达式：Long 与 double 两支会被数值提升统一成
-                //   Double（结果是 9.007199254740992E15），sum(CAST(x AS BIGINT)) 溢写回读丢精度。
-                Object pick;
-                if (val == null) {
-                    pick = null;
-                } else if (val instanceof java.math.BigDecimal bd) {
-                    pick = bd;
-                } else if (val instanceof Long || val instanceof Integer
-                        || val instanceof Short || val instanceof Byte) {
-                    pick = ((Number) val).longValue();
-                } else {
-                    pick = ((Number) val).doubleValue();
-                }
-                yield new Object[]{pick};
-            }
-            case "min", "max", "any" -> {
-                // 状态列与输入列同型（时间戳 / 日期 / 字符串 / 数值…），原样读回再规范化。
-                // ANY 与 MIN/MAX 同状态形态：Object[]{单值}。
-                Object val = root.getVector(startCol).getObject(row);
-                yield new Object[]{com.dojao.core.function.aggregate.MinMaxSupport.normalize(val)};
-            }
-            case "avg" -> {
-                Object sumVal = root.getVector(startCol).getObject(row);
-                Object cntVal = root.getVector(startCol + 1).getObject(row);
-                Object sum = sumVal instanceof java.math.BigDecimal bd ? bd
-                        : (sumVal == null ? 0.0d : ((Number) sumVal).doubleValue());
-                long cnt = cntVal == null ? 0L : ((Number) cntVal).longValue();
-                yield new Object[]{sum, cnt};
-            }
-            case "count_distinct" -> {
-                org.apache.arrow.vector.VarCharVector vv =
-                        (org.apache.arrow.vector.VarCharVector) root.getVector(startCol);
-                yield com.dojao.core.function.aggregate.CountDistinctAggregateFunction
-                        .decode(vv.isNull(row) ? null : vv.get(row));
-            }
-            default -> throw new UnsupportedOperationException(
-                    "Cannot read spilt state for aggregate: " + spec.aggregate().functionName());
-        };
+    /**
+     * 从标量溢写行读回一个规格的状态：列宽度 / 单元格还原全部由
+     * {@link AggregateSpillFunction#spillStateColumns()} / {@link AggregateSpillFunction#restoreSpillState}
+     * 决定，不再按函数名开关。
+     */
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private Object readStateFromSpillCols(VectorSchemaRoot root, int row, int si, int startCol) {
+        AggregateSpillFunction fn = requireSpill(si);
+        int cols = fn.spillStateColumns();
+        if (cols <= 0) return aggregations.get(si).aggregate().createState();
+        Object[] cells = new Object[cols];
+        for (int i = 0; i < cols; i++) {
+            cells[i] = root.getVector(startCol + i).getObject(row);
+        }
+        return fn.restoreSpillState(cells);
+    }
+
+    /**
+     * 取规格的溢写契约。系统内建聚合必须实现 {@link AggregateSpillFunction}（溢写是硬性标准）；
+     * 用户 UDF 未实现时保持旧的响亮失败，不静默丢状态。
+     */
+    private AggregateSpillFunction<?> requireSpill(int si) {
+        AggregateFunction<?> aggregate = aggregations.get(si).aggregate();
+        if (aggregate instanceof AggregateSpillFunction<?> fn) return fn;
+        String name = aggregate == null ? "collect-evaluate" : aggregate.functionName();
+        throw new UnsupportedOperationException(
+                "聚合函数 [" + name + "] 未实现 AggregateSpillFunction（系统内建聚合的溢写标准），无法溢写");
     }
 
     @SuppressWarnings("unchecked")

@@ -1,6 +1,9 @@
 package com.dojao.core.function.aggregate;
 
-import com.dojao.spi.function.AggregateFunction;
+import com.dojao.spi.function.AggregateSpillFunction;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -12,7 +15,7 @@ import java.math.RoundingMode;
  * <p>与 {@link SumAggregateFunction} 相同：DECIMAL 输入切换为 BigDecimal 精确累加
  * （避免 {@code avg(amount)} 带浮点尾差），纯数值列仍走 double 历史口径。</p>
  */
-public class AvgAggregateFunction implements AggregateFunction<Object[]> {
+public class AvgAggregateFunction implements AggregateSpillFunction<Object[]> {
 
     public static final AvgAggregateFunction INSTANCE = new AvgAggregateFunction();
     private static final int SUM = 0, CNT = 1;
@@ -69,4 +72,31 @@ public class AvgAggregateFunction implements AggregateFunction<Object[]> {
     @Override public String functionName() { return "avg"; }
 
     @Override public String display() { return "平均值：数值列求和/计数 AVG(col)"; }
+
+    // ==================== 溢写契约 ====================
+
+    @Override public SpillKind spillKind() { return SpillKind.SCALAR; }
+
+    @Override public int spillStateColumns() { return 2; }
+
+    @Override
+    public Field spillStateField(int index, String outputName,
+                                 ArrowType outputType, ArrowType secondInputType) {
+        // 第 0 列 = sum（跟随结果类型：DECIMAL → Decimal，数值 → FLOAT64）；第 1 列 = cnt（恒 BIGINT）
+        return index == 0
+                ? new Field(outputName + "_s0_sum", FieldType.nullable(outputType), null)
+                : new Field(outputName + "_s1_cnt",
+                        FieldType.nullable(new ArrowType.Int(64, true)), null);
+    }
+
+    @Override public Object spillStateCell(Object[] state, int index) { return state[index]; }
+
+    @Override
+    public Object[] restoreSpillState(Object[] cells) {
+        Object sumVal = cells[SUM];
+        Object sum = sumVal instanceof BigDecimal bd ? bd
+                : (sumVal == null ? 0.0d : ((Number) sumVal).doubleValue());
+        long cnt = toLong(cells[CNT]);
+        return new Object[]{sum, cnt};
+    }
 }

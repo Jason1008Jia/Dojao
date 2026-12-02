@@ -1,6 +1,9 @@
 package com.dojao.core.function.aggregate;
 
-import com.dojao.spi.function.AggregateFunction;
+import com.dojao.spi.function.AggregateSpillFunction;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
 
 /**
  * MAX —— State = Object[1]（当前最大值；{@code null} = 尚未见到非 NULL 值）。
@@ -9,7 +12,7 @@ import com.dojao.spi.function.AggregateFunction;
  * ⇒ {@code MAX(order_time)} 恒为 NULL（即使列里没有 NULL）。现按 {@link MinMaxSupport} 的规范化
  * 口径比较任意可比较类型；输出列类型由聚合表按输入列 Arrow 类型决定。</p>
  */
-public class MaxAggregateFunction implements AggregateFunction<Object[]> {
+public class MaxAggregateFunction implements AggregateSpillFunction<Object[]> {
 
     public static final MaxAggregateFunction INSTANCE = new MaxAggregateFunction();
 
@@ -36,4 +39,22 @@ public class MaxAggregateFunction implements AggregateFunction<Object[]> {
     @Override public String functionName() { return "max"; }
 
     @Override public String display() { return "最大值：任意可比较列（数值 / 日期时间 / 字符串）的最大值 MAX(col)"; }
+
+    // ==================== 溢写契约 ====================
+
+    @Override public SpillKind spillKind() { return SpillKind.SCALAR; }
+
+    @Override
+    public Field spillStateField(int index, String outputName,
+                                 ArrowType outputType, ArrowType secondInputType) {
+        // 状态列与结果同型（与输入严格同型：时间戳 / 日期 / 字符串 / 布尔 / Decimal / 二进制）
+        return new Field(outputName + "_s0", FieldType.nullable(outputType), null);
+    }
+
+    @Override public Object spillStateCell(Object[] state, int index) { return state[0]; }
+
+    @Override
+    public Object[] restoreSpillState(Object[] cells) {
+        return new Object[]{MinMaxSupport.normalize(cells[0])};
+    }
 }

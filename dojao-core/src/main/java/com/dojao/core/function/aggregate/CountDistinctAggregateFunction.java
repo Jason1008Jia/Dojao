@@ -1,6 +1,8 @@
 package com.dojao.core.function.aggregate;
 
-import com.dojao.spi.function.AggregateFunction;
+import com.dojao.spi.function.AggregateSpillFunction;
+import org.apache.arrow.vector.types.FloatingPointPrecision;
+import org.apache.arrow.vector.types.pojo.ArrowType;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Set;
@@ -29,7 +31,7 @@ import java.util.Set;
  * @version 2.0
  * @date 2026/9/24
  */
-public class CountDistinctAggregateFunction implements AggregateFunction<Set<Object>> {
+public class CountDistinctAggregateFunction implements AggregateSpillFunction<Set<Object>> {
 
     public static final CountDistinctAggregateFunction INSTANCE = new CountDistinctAggregateFunction();
 
@@ -88,6 +90,36 @@ public class CountDistinctAggregateFunction implements AggregateFunction<Set<Obj
     @Override
     public String display() {
         return "去重计数：COUNT(DISTINCT x)";
+    }
+
+    // ==================== 溢写契约 ====================
+
+    @Override public SpillKind spillKind() { return SpillKind.DISTINCT_VALUES; }
+
+    @Override public long spillValueCount(Set<Object> state) { return state.size(); }
+
+    @Override public void spillValues(Set<Object> state, SpillValueConsumer consumer) {
+        for (Object v : state) consumer.accept(v, null);
+    }
+
+    /**
+     * 去重值列类型：值在累加时已规范化为 Long / Double / String（日期 / Decimal 也一样），
+     * 故只需 BIGINT / FLOAT8 / VARCHAR 三选一，不依赖输入 Arrow 类型。
+     */
+    @Override
+    public ArrowType distinctValueType(Set<Object> state) {
+        if (state != null) {
+            for (Object v : state) {
+                if (v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte) {
+                    return new ArrowType.Int(64, true);
+                }
+                if (v instanceof Number) {
+                    return new ArrowType.FloatingPoint(FloatingPointPrecision.DOUBLE);
+                }
+                return ArrowType.Utf8.INSTANCE;
+            }
+        }
+        return ArrowType.Utf8.INSTANCE;
     }
 
     /** 规范化输入值：byte[] → String、整型 Number → Long、其余 Number → Double、其它 → String。 */

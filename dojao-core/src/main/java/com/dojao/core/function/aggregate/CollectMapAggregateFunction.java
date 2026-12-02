@@ -1,8 +1,9 @@
 package com.dojao.core.function.aggregate;
 
-import com.dojao.spi.function.AggregateFunction;
+import com.dojao.spi.function.AggregateSpillFunction;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -23,7 +24,7 @@ import java.util.Map;
  * @author jiaxin
  * @date 2026/11/20
  */
-public class CollectMapAggregateFunction implements AggregateFunction<CollectMapAggregateFunction.MapState> {
+public class CollectMapAggregateFunction implements AggregateSpillFunction<CollectMapAggregateFunction.MapState> {
 
     /** 覆盖模式（默认）：相同 key 后者覆盖。 */
     public static final CollectMapAggregateFunction OVERWRITE = new CollectMapAggregateFunction(false);
@@ -129,5 +130,29 @@ public class CollectMapAggregateFunction implements AggregateFunction<CollectMap
     public String display() {
         return "收集映射：把分组内 (key, value) 对收集为 Map COLLECT_MAP(k, v)（MAP_AGG 等价；"
                 + "第三参数 TRUE 时同 key 值追加为数组）";
+    }
+
+    // ==================== 溢写契约 ====================
+
+    @Override public SpillKind spillKind() { return SpillKind.VALUE_PAIRS; }
+
+    /** 追加模式按元素计数（每条目一行），覆盖模式按 map 条目计数。 */
+    @Override public long spillValueCount(MapState state) {
+        return state.elementCount();
+    }
+
+    /** 逐值流：[key..., mapKey, mapValue]；追加模式下同 key 的每个列表元素各一行。 */
+    @Override
+    @SuppressWarnings("unchecked")
+    public void spillValues(MapState state, SpillValueConsumer consumer) {
+        for (Map.Entry<Object, Object> e : state.map.entrySet()) {
+            if (append) {
+                for (Object elem : (Collection<Object>) e.getValue()) {
+                    consumer.accept(e.getKey(), elem);
+                }
+            } else {
+                consumer.accept(e.getKey(), e.getValue());
+            }
+        }
     }
 }

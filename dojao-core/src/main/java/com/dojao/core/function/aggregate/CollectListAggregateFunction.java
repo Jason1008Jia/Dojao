@@ -1,6 +1,6 @@
 package com.dojao.core.function.aggregate;
 
-import com.dojao.spi.function.AggregateFunction;
+import com.dojao.spi.function.AggregateSpillFunction;
 
 import java.util.ArrayList;
 
@@ -17,7 +17,7 @@ import java.util.ArrayList;
  * @author jiaxin
  * @date 2026/11/14
  */
-public class CollectListAggregateFunction implements AggregateFunction<ArrayList<Object>> {
+public class CollectListAggregateFunction implements AggregateSpillFunction<ArrayList<Object>> {
 
     public static final CollectListAggregateFunction INSTANCE = new CollectListAggregateFunction();
 
@@ -59,5 +59,15 @@ public class CollectListAggregateFunction implements AggregateFunction<ArrayList
     @Override
     public String display() {
         return "收集列表：把分组内非 NULL 值按出现顺序收集为数组 COLLECT_LIST(col)（ARRAY_AGG 等价）";
+    }
+
+    // ==================== 溢写契约 ====================
+
+    @Override public SpillKind spillKind() { return SpillKind.VALUES; }
+
+    @Override public long spillValueCount(ArrayList<Object> state) { return state.size(); }
+
+    @Override public void spillValues(ArrayList<Object> state, SpillValueConsumer consumer) {
+        for (Object v : state) consumer.accept(v, null);
     }
 }

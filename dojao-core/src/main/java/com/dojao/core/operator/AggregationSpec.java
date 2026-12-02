@@ -2,6 +2,7 @@ package com.dojao.core.operator;
 
 import com.dojao.core.function.aggregate.*;
 import com.dojao.spi.function.AggregateFunction;
+import com.dojao.spi.function.AggregateSpillFunction;
 import com.dojao.spi.function.CollectAggregateFunction;
 import org.apache.arrow.vector.types.FloatingPointPrecision;
 import org.apache.arrow.vector.types.pojo.ArrowType;
@@ -112,11 +113,33 @@ public record AggregationSpec(
     }
 
     /**
+     * 本规格的聚合函数（若实现 {@link AggregateSpillFunction}）；collect-evaluate / 外部 UDF 为 null。
+     *
+     * <p>溢写布局与逐值流形态一律以该接口为准 —— 系统内建聚合的硬性标准见
+     * {@link AggregateSpillFunction}，溢写层不再按函数名开关。</p>
+     */
+    public AggregateSpillFunction<?> spillFunction() {
+        return aggregate instanceof AggregateSpillFunction<?> fn ? fn : null;
+    }
+
+    /**
      * 状态是否走「逐值溢写流」（collect_list / collect_set / collect_ordered_list / collect_map）：
      * 标量流里不占列。
      */
     public boolean usesCollectSpill() {
-        return isCollectArray() || isCollectMap();
+        AggregateSpillFunction<?> fn = spillFunction();
+        return fn != null && fn.spillKind().isCollectStream();
+    }
+
+    /**
+     * 标量溢写流里该聚合占的<b>状态列数</b>（由 {@link AggregateSpillFunction#spillStateColumns()}
+     * 声明：{@code avg} / {@code arg_max} / {@code arg_min} 为 2，逐值流为 0，其余 1）。
+     *
+     * <p>非溢写聚合（外部 UDF）按 1 列兜底 —— 它们真正被溢写时会响亮失败。</p>
+     */
+    public int scalarStateColumns() {
+        AggregateSpillFunction<?> fn = spillFunction();
+        return fn != null ? fn.spillStateColumns() : 1;
     }
 
     /**
