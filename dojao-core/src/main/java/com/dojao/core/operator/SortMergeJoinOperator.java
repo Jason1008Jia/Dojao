@@ -3,6 +3,8 @@ package com.dojao.core.operator;
 import com.dojao.common.data.Page;
 import com.dojao.common.memory.NodeMemory;
 import com.dojao.core.config.ResourceConfig;
+import com.dojao.core.operator.expr.ExprEvaluator;
+import com.dojao.core.operator.expr.ExprParser;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.*;
 import org.apache.arrow.vector.ipc.ArrowFileReader;
@@ -57,12 +59,16 @@ import java.util.function.Consumer;
  */
 public class SortMergeJoinOperator extends AbstractMeasurableOperator implements MergeProgress, Explainable {
 
-    /** EXPLAIN 明细：算法（shuffle / broadcast / sort_merge）+ 是否可溢写 + 连接类型 / 连接键 / 分区数。 */
+    /** EXPLAIN 明细：算法（shuffle / broadcast / sort_merge）+ 是否可溢写 + 连接类型 / 连接键 / 分区数 / ON 残差。 */
     @Override
     public List<String> explainLines() {
-        return List.of("algorithm: " + JoinExplain.localSortMerge(memoryLimit, numPartitions)
+        List<String> lines = new ArrayList<>();
+        lines.add("algorithm: " + JoinExplain.localSortMerge(memoryLimit, numPartitions)
                 + " type=" + joinType
                 + " keys=" + leftKeyColumns + "=" + rightKeyColumns + " partitions=" + numPartitions);
+        if (onLeftFilter != null) lines.add("on-left-filter: " + onLeftFilter);
+        if (onRightFilter != null) lines.add("on-right-filter: " + onRightFilter);
+        return lines;
     }
 
     private static final int OUTPUT_BATCH_SIZE = 50000;
@@ -85,6 +91,23 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
     private final List<String> leftKeyColumns;
     private final List<String> rightKeyColumns;
     private final JoinType joinType;
+    /**
+     * ON 子句中的<b>单侧残差谓词</b>（只引用一侧的列，已去限定符），null = 无。
+     *
+     * <p>语义与 {@link HashJoinOperator} 完全一致：谓词为假 ≠ 过滤，而是「未匹配」——
+     * LEFT/FULL 的左行、RIGHT/FULL 的右行仍要 NULL 扩展输出；也不能下推到扫描
+     * （保留侧会被永久丢掉）。归并期在<b>匹配 key 组内</b>逐行求值：
+     * 匹配对 = keyEqual ∧ leftOk(l) ∧ rightOk(r)；左孤儿 = ¬leftOk(l) ∨ 组内无 rightOk 行；
+     * 右孤儿 = ¬rightOk(r) ∨ 组内无 leftOk 行。NULL 键组与键不相交组不涉及残差（整体按孤儿处理）。</p>
+     */
+    private final String onLeftFilter;
+    private final String onRightFilter;
+    /** 预编译的残差谓词求值器（构造期解析；运行期按<b>批</b>求值出布尔掩码，逐行只查布尔位）。 */
+    private final ExprEvaluator leftFilterEvaluator;
+    private final ExprEvaluator rightFilterEvaluator;
+    /** 残差谓词引用的列名（列裁剪必须保留，否则求值批里找不到列）。 */
+    private final Set<String> onLeftFilterColumns;
+    private final Set<String> onRightFilterColumns;
     private final long memoryLimit;
     private final BufferAllocator allocator;
     /**
@@ -120,6 +143,12 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
     public List<String> getLeftKeyColumns() { return leftKeyColumns; }
     public List<String> getRightKeyColumns() { return rightKeyColumns; }
     public JoinType getJoinType() { return joinType; }
+
+    /** ON 左（probe 侧）残差谓词引用的列 —— 列裁剪必须保留（否则求值批缺列）。 */
+    public Set<String> onLeftFilterColumns() { return onLeftFilterColumns; }
+
+    /** ON 右（build 侧）残差谓词引用的列 —— 列裁剪必须保留。 */
+    public Set<String> onRightFilterColumns() { return onRightFilterColumns; }
 
     /**
      * 列裁剪后把声明列收窄到实际输入页的列集 —— 见
@@ -219,12 +248,42 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
                                   int numPartitions,
                                   List<Field> declaredRightFields,
                                   List<Field> declaredLeftFields) {
+        this(leftUpstream, rightUpstream, leftKeyColumns, rightKeyColumns, joinType, memoryLimit,
+                numPartitions, declaredRightFields, declaredLeftFields, null, null);
+    }
+
+    /**
+     * @param onLeftFilter  ON 子句中只引用左表的残差谓词（已去限定符），null = 无
+     * @param onRightFilter ON 子句中只引用右表的残差谓词（已去限定符），null = 无
+     */
+    public SortMergeJoinOperator(Operator leftUpstream,
+                                  Operator rightUpstream,
+                                  List<String> leftKeyColumns,
+                                  List<String> rightKeyColumns,
+                                  JoinType joinType,
+                                  long memoryLimit,
+                                  int numPartitions,
+                                  List<Field> declaredRightFields,
+                                  List<Field> declaredLeftFields,
+                                  String onLeftFilter,
+                                  String onRightFilter) {
         super("SortMergeJoin", "SortMergeJoin", 2);
         this.leftUpstream = leftUpstream;
         this.rightUpstream = rightUpstream;
         this.leftKeyColumns = leftKeyColumns;
         this.rightKeyColumns = rightKeyColumns;
         this.joinType = joinType;
+        this.onLeftFilter = blankToNull(onLeftFilter);
+        this.onRightFilter = blankToNull(onRightFilter);
+        // 构造期解析：表达式非法时立刻失败（而不是跑起来后在归并线程里才抛）。
+        this.leftFilterEvaluator = this.onLeftFilter == null
+                ? null : new ExprEvaluator(ExprParser.parse(this.onLeftFilter));
+        this.rightFilterEvaluator = this.onRightFilter == null
+                ? null : new ExprEvaluator(ExprParser.parse(this.onRightFilter));
+        this.onLeftFilterColumns = this.leftFilterEvaluator == null
+                ? Set.of() : Set.copyOf(this.leftFilterEvaluator.columnArgs());
+        this.onRightFilterColumns = this.rightFilterEvaluator == null
+                ? Set.of() : Set.copyOf(this.rightFilterEvaluator.columnArgs());
         this.memoryLimit = memoryLimit;
         this.numPartitions = numPartitions;
         this.partitionRowsOut = new AtomicLongArray(numPartitions);
@@ -413,6 +472,28 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
         if (t instanceof RuntimeException re) return re;
         if (t instanceof Error err) throw err;
         return new RuntimeException("SortMergeJoin 分区归并失败", t);
+    }
+
+    private static String blankToNull(String s) {
+        return s == null || s.isBlank() ? null : s;
+    }
+
+    /**
+     * 对一份批数据求值 ON 残差谓词 → 逐行布尔掩码（true = 通过；NULL / 假 = 不通过，
+     * 与 {@code FilterOperator} / {@link HashJoinOperator} 同口径）。evaluator == null（该侧无残差）
+     * 或空批 → null（语义为「全部通过」，避免无谓分配）。
+     */
+    private boolean[] evaluateResidualMask(ExprEvaluator evaluator, VectorSchemaRoot root, String outName) {
+        if (evaluator == null || root == null) return null;
+        int rows = root.getRowCount();
+        if (rows == 0) return null;
+        boolean[] mask = new boolean[rows];
+        try (FieldVector v = evaluator.evaluate(root, allocator, outName)) {
+            for (int r = 0; r < rows; r++) {
+                mask[r] = !v.isNull(r) && ExprEvaluator.truthy(v.getObject(r));
+            }
+        }
+        return mask;
     }
 
     /**
@@ -700,31 +781,126 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
     }
 
     /**
-     * 匹配 key 组的 cross join，两侧的组都可能跨多个 batch。
+     * 扫描一侧<b>当前整个 key 组</b>（可跨多个 batch），判断组内是否存在「该侧残差谓词为真」的行。
+     *
+     * <p>返回值语义：{@code evaluator == null}（该侧无残差）→ 恒 true（组非空即存在通过行）；
+     * 否则遍历组的每一行查布尔掩码，找到第一个 true 即早停。迭代器随扫描前进：找到即停在
+     * 该行（调用方需 rewind 重扫）；未找到则消费完整个组，停在组外。</p>
+     */
+    private boolean groupHasResidualRow(FileIterator it, ExprEvaluator evaluator) {
+        if (evaluator == null) return true;
+        Object key = it.currentKey();
+        while (true) {
+            checkCancelled();
+            boolean[] mask = it.residualMask(evaluator);
+            if (mask == null) return true;   // 当前批无数据（不会发生）：按「存在」处理，调用方 rewind
+            // ★只扫当前 key 组：同批内后面 key 的通过行不属于本组，越界读会让
+            //   「本组右侧全被残差否决」被误判为存在通过行 ⇒ 左行该补孤儿却没补。
+            while (it.row < it.rowCount && it.readAndEqual(key)) {
+                if (mask[it.physicalRow(it.row)]) return true;
+                it.row++;
+            }
+            if (!it.atBatchEnd()) break;                    // 同批内已到下一个 key
+            if (!it.nextBatch()) break;                     // 无更多数据
+            if (!keysEqual(key, it.currentKey())) break;    // 下一批已经是新 key
+        }
+        return false;
+    }
+
+    /**
+     * 匹配 key 组的 cross join，两侧的组都可能跨多个 batch；支持 ON 单侧残差谓词。
      *
      * <p>左组按块流式推进；每换一个左块，就把右迭代器 rewind 回右组起点、重新逐块扫描右组
      * （跨批时从磁盘重读切片）。这样任一时刻只驻留左右各一个回读切片，内存与组大小无关。</p>
+     *
+     * <p><b>残差语义</b>（与 {@link HashJoinOperator} 一致）：匹配对 = keyEqual ∧ leftOk(l) ∧
+     * rightOk(r)，其中 leftOk/rightOk 是该侧 ON 残差谓词的逐行真值（无残差 = 恒真）。
+     * 行「未匹配」当且仅当它自己 Ok 为假、或对侧组内没有任何 Ok 行 —— 故只需组级的存在性
+     * anyLeftOk / anyRightOk，无需逐行 matched 数组：
+     * <ul>
+     *   <li>左孤儿（LEFT/FULL）= {@code !leftOk(l) ∨ !anyRightOk}；</li>
+     *   <li>右孤儿（RIGHT/FULL）= {@code !rightOk(r) ∨ !anyLeftOk}。</li>
+     * </ul>
+     * 组内右侧全被残差否决（anyRightOk = false）时连交叉扫描都跳过，整组左行按孤儿输出。</p>
      *
      * <p>结束时 left 已越过左组、right 停在右组末尾（两者各自指向下一组起点或耗尽）。</p>
      */
     private void crossJoinKeyGroup(FileIterator left, FileIterator right, JoinOutputBuffer buf) {
         Object key = left.currentKey();
         FileIterator.Mark rightStart = right.mark();
+        boolean needLeftOrphan = joinType == JoinType.LEFT || joinType == JoinType.FULL;
+        boolean needRightOrphan = joinType == JoinType.RIGHT || joinType == JoinType.FULL;
+
+        // 预扫右组：决定「左行是否还有可匹配的右行」。无右残差时组非空 ⇒ 恒有。
+        // 找到即停（迭代器停在组中，需 rewind）；全部否决则已消费到组外，无需再重扫。
+        boolean anyRightOk;
+        if (rightFilterEvaluator != null) {
+            anyRightOk = groupHasResidualRow(right, rightFilterEvaluator);
+            if (anyRightOk) right.rewind(rightStart);
+        } else {
+            anyRightOk = true;
+        }
+        // 左组 Ok 行存在性只在需要补发右孤儿时判定；无左残差 ⇒ 组非空即恒真。
+        boolean anyLeftOk = leftFilterEvaluator == null || !needRightOrphan;
+
         while (true) {
             checkCancelled();
             List<int[]> lChunk = left.collectKeyChunk();
-            right.rewind(rightStart);
-            while (true) {
-                checkCancelled();
-                List<int[]> rChunk = right.collectKeyChunk();
-                crossJoinInBuffer(left, lChunk, right, rChunk, buf);
-                if (!right.atBatchEnd()) break;                     // 同批内已到下一个 key
-                if (!right.nextBatch()) break;                      // 右组结束（无更多数据）
-                if (!keysEqual(key, right.currentKey())) break;     // 下一批已经是新 key
+            boolean[] lMask = left.residualMask(leftFilterEvaluator);
+            if (!anyLeftOk) {
+                for (int[] lr : lChunk) {
+                    for (int li = lr[0]; li < lr[1]; li++) {
+                        if (lMask == null || lMask[left.physicalRow(li)]) { anyLeftOk = true; break; }
+                    }
+                    if (anyLeftOk) break;
+                }
+            }
+            // 左孤儿：本行 leftOk 为假恒为孤儿；组内无任何 rightOk 行 ⇒ 全部左行孤儿。
+            if (needLeftOrphan) {
+                for (int[] lr : lChunk) {
+                    for (int li = lr[0]; li < lr[1]; li++) {
+                        int pl = left.physicalRow(li);
+                        if (!anyRightOk || (lMask != null && !lMask[pl])) {
+                            buf.appendLeftOrphanRow(left, pl);
+                        }
+                    }
+                }
+            }
+            if (anyRightOk) {
+                right.rewind(rightStart);
+                while (true) {
+                    checkCancelled();
+                    List<int[]> rChunk = right.collectKeyChunk();
+                    boolean[] rMask = right.residualMask(rightFilterEvaluator);
+                    crossJoinInBuffer(left, lChunk, lMask, right, rChunk, rMask, buf);
+                    if (!right.atBatchEnd()) break;                     // 同批内已到下一个 key
+                    if (!right.nextBatch()) break;                      // 右组结束（无更多数据）
+                    if (!keysEqual(key, right.currentKey())) break;     // 下一批已经是新 key
+                }
             }
             if (!left.atBatchEnd()) break;              // 同批内已到下一个 key → 左组结束
             if (!left.nextBatch()) break;               // 无更多数据
             if (!keysEqual(key, left.currentKey())) break;
+        }
+        // 右孤儿：本行 rightOk 为假恒为孤儿；组内无任何 leftOk 行 ⇒ 全部右行孤儿。
+        if (needRightOrphan) {
+            right.rewind(rightStart);
+            while (true) {
+                checkCancelled();
+                List<int[]> rChunk = right.collectKeyChunk();
+                boolean[] rMask = right.residualMask(rightFilterEvaluator);
+                for (int[] rr : rChunk) {
+                    for (int ri = rr[0]; ri < rr[1]; ri++) {
+                        int pr = right.physicalRow(ri);
+                        if (!anyLeftOk || (rMask != null && !rMask[pr])) {
+                            buf.appendRightOrphanRow(right, pr);
+                        }
+                    }
+                }
+                if (!right.atBatchEnd()) break;
+                if (!right.nextBatch()) break;
+                if (!keysEqual(key, right.currentKey())) break;
+            }
         }
     }
 
@@ -745,6 +921,17 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
         private int row;
         private int rowCount;
 
+        // ---- ON 残差掩码缓存 ----
+        /** 求值掩码用的分配器（本算子 allocator；内存/索引模式没有文件分配器，必须单独持有）。 */
+        private final BufferAllocator maskAllocator;
+        /** 索引模式的物理总行数（accumulator.rowCount）—— 合成 root 的行数不能用 valueCount 推断。 */
+        private final int physRows;
+        /** 文件/内存模式：当前 currentRoot 的掩码（按 root 身份失效）。 */
+        private boolean[] maskCache;
+        private VectorSchemaRoot maskRoot;
+        /** 索引模式：整份物理数据的掩码（算一次，按 sortedIndices 映射逻辑行）。 */
+        private boolean[] indexMask;
+
         /** 迭代器位置快照：文件模式下按 (文件, 切片起始 block, 行偏移) 定位，供跨批 key 组重扫。 */
         record Mark(int fileIdx, int sliceFirstBlock, int row) { }
 
@@ -759,10 +946,12 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
             this.inMemory = false;
             this.sortedIndices = null;
             this.sourceVectors = null;
+            this.maskAllocator = allocator;
+            this.physRows = 0;
         }
 
         /** 内存模式：直接用已排序的 VectorSchemaRoot，不加载文件 */
-        FileIterator(VectorSchemaRoot root, int[] keyCols) {
+        FileIterator(VectorSchemaRoot root, int[] keyCols, BufferAllocator allocator) {
             this.pa = null;
             this.allocator = null;
             this.keyCols = keyCols;
@@ -773,10 +962,13 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
             this.inMemory = true;
             this.sortedIndices = null;
             this.sourceVectors = null;
+            this.maskAllocator = allocator;
+            this.physRows = 0;
         }
 
         /** 索引模式：零拷贝，直接持有 accumulator 向量引用 + 排序索引，不包装 VectorSchemaRoot */
-        FileIterator(int[] sortedIndices, List<FieldVector> vectors, int[] keyCols) {
+        FileIterator(int[] sortedIndices, List<FieldVector> vectors, int[] keyCols,
+                     BufferAllocator allocator, int physRows) {
             this.pa = null;
             this.allocator = null;
             this.keyCols = keyCols;
@@ -787,6 +979,47 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
             this.row = 0;
             this.rowCount = sortedIndices.length;
             this.currentRoot = null;
+            this.maskAllocator = allocator;
+            this.physRows = physRows;
+        }
+
+        /**
+         * 当前批的 ON 残差真值掩码（true = 谓词通过；NULL/假 = 不通过）。evaluator == null 或当前
+         * 无数据 → null（全部通过）。文件/内存模式按 currentRoot 身份缓存（同一批只求值一次，
+         * 跨批 / 切片重载时自动重算）；索引模式对整份物理数据求值一次，逻辑行经
+         * {@link #physicalRow(int)} 映射取掩码。
+         */
+        boolean[] residualMask(ExprEvaluator evaluator) {
+            if (evaluator == null) return null;
+            if (sortedIndices != null) {
+                if (indexMask == null) {
+                    List<Field> fields = new ArrayList<>(sourceVectors.size());
+                    for (FieldVector v : sourceVectors) fields.add(v.getField());
+                    // accumulator 的列向量可能从未 setValueCount（valueCount=0），行数必须显式给；
+                    // 求值器逐行按 buffers 取值，不依赖 valueCount。
+                    VectorSchemaRoot synthetic = new VectorSchemaRoot(fields, sourceVectors, physRows);
+                    indexMask = evaluateMaskOn(synthetic, evaluator);
+                }
+                return indexMask;
+            }
+            if (currentRoot == null) return null;
+            if (maskCache == null || maskRoot != currentRoot) {
+                maskCache = evaluateMaskOn(currentRoot, evaluator);
+                maskRoot = currentRoot;
+            }
+            return maskCache;
+        }
+
+        private boolean[] evaluateMaskOn(VectorSchemaRoot root, ExprEvaluator evaluator) {
+            int rows = root.getRowCount();
+            if (rows == 0) return null;
+            boolean[] mask = new boolean[rows];
+            try (FieldVector v = evaluator.evaluate(root, maskAllocator, "__on_residual")) {
+                for (int r = 0; r < rows; r++) {
+                    mask[r] = !v.isNull(r) && ExprEvaluator.truthy(v.getObject(r));
+                }
+            }
+            return mask;
         }
 
         boolean nextBatch() {
@@ -990,10 +1223,11 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
     /** 三路分发：索引模式 > 内存模式 > 文件模式 */
     private FileIterator createIterator(PartitionState<RowAccumulator> pa, int[] keyIdx) {
         if (pa.sortedIndices != null && pa.indexSource != null) {
-            return new FileIterator(pa.sortedIndices, pa.indexSource.vectors, keyIdx);
+            return new FileIterator(pa.sortedIndices, pa.indexSource.vectors, keyIdx,
+                    allocator, pa.indexSource.rowCount);
         }
         if (pa.inMemoryRoot != null) {
-            return new FileIterator(pa.inMemoryRoot, keyIdx);
+            return new FileIterator(pa.inMemoryRoot, keyIdx, allocator);
         }
         return new FileIterator(pa, allocator, keyIdx);
     }
@@ -1021,16 +1255,22 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
         }
     }
 
-    /** cross join 一组匹配的 key */
-    private void crossJoinInBuffer(FileIterator left, List<int[]> lRanges,
-                                    FileIterator right, List<int[]> rRanges,
+    /**
+     * cross join 一组匹配的 key。{@code lMask} / {@code rMask} 为该侧 ON 残差的逐行真值掩码
+     * （null = 无残差，全部通过）：只有两侧都通过的行对才是匹配对。
+     */
+    private void crossJoinInBuffer(FileIterator left, List<int[]> lRanges, boolean[] lMask,
+                                    FileIterator right, List<int[]> rRanges, boolean[] rMask,
                                     JoinOutputBuffer buf) {
         for (int[] lr : lRanges) {
             for (int li = lr[0]; li < lr[1]; li++) {
                 int pl = left.physicalRow(li);
+                if (lMask != null && !lMask[pl]) continue;
                 for (int[] rr : rRanges) {
                     for (int ri = rr[0]; ri < rr[1]; ri++) {
-                        buf.appendMatchedRow(left, pl, right, right.physicalRow(ri));
+                        int pr = right.physicalRow(ri);
+                        if (rMask != null && !rMask[pr]) continue;
+                        buf.appendMatchedRow(left, pl, right, pr);
                     }
                 }
             }
@@ -1273,6 +1513,9 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
         //    同一文件可能被非连续的 keyBatch 引用，所以不淘汰，只增不减
         Map<Integer, VectorSchemaRoot> leftCache = new LinkedHashMap<>();
         Map<Integer, VectorSchemaRoot> rightCache = new LinkedHashMap<>();
+        // ON 残差掩码（按批文件下标缓存：root 加载后内容恒定，掩码只算一次）。无残差 → null。
+        Map<Integer, boolean[]> leftMasks = leftFilterEvaluator == null ? null : new LinkedHashMap<>();
+        Map<Integer, boolean[]> rightMasks = rightFilterEvaluator == null ? null : new LinkedHashMap<>();
 
         JoinOutputBuffer buf = new JoinOutputBuffer(pid);
         boolean ok = false;
@@ -1297,21 +1540,33 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
                     boolean rightHas = rs != null && !rs.isEmpty();
 
                     if (leftHas && rightHas && !hasNullKey(key)) {
-                        buf.appendCrossJoinSegments(leftCache, ls, rightCache, rs);
+                        // 匹配 key 组：残差为假的行不参与配对，只按「未匹配」补孤儿 ——
+                        // 语义与流式路径一致（见 crossJoinKeyGroup）：先定两侧组级存在性
+                        // （顺带算好组内各批掩码），再按「!本行Ok ∨ 对侧无Ok行」补孤儿。
+                        boolean anyLeftOk = anySegmentRowOk(leftCache, leftMasks, ls,
+                                leftFilterEvaluator, "__on_left");
+                        boolean anyRightOk = anySegmentRowOk(rightCache, rightMasks, rs,
+                                rightFilterEvaluator, "__on_right");
+                        buf.appendCrossJoinSegments(leftCache, ls, leftMasks, rightCache, rs, rightMasks);
+                        if (joinType == JoinType.LEFT || joinType == JoinType.FULL)
+                            outputIndexOrphan(leftCache, leftMasks, ls, buf, true, anyRightOk);
+                        if (joinType == JoinType.RIGHT || joinType == JoinType.FULL)
+                            outputIndexOrphan(rightCache, rightMasks, rs, buf, false, anyLeftOk);
                     } else if (leftHas && hasNullKey(key)) {
                         // ★NULL 键不相交（SQL 语义）：两侧 NULL 组各自当孤儿，不交叉相乘。
+                        // NULL 键永不匹配 ⇒ 对侧「Ok 行存在性」恒为假 ⇒ 全部行都是孤儿（与残差无关）。
                         if (joinType == JoinType.LEFT || joinType == JoinType.FULL)
-                            outputIndexOrphan(leftCache, ls, buf, true);
+                            outputIndexOrphan(leftCache, null, ls, buf, true, false);
                         if (joinType == JoinType.RIGHT || joinType == JoinType.FULL)
-                            outputIndexOrphan(rightCache, rs, buf, false);
+                            outputIndexOrphan(rightCache, null, rs, buf, false, false);
                     } else if (leftHas) {
-                        // LEFT/FULL: 左有右无 → 左孤儿
+                        // LEFT/FULL: 左有右无 → 左孤儿（对侧无行 ⇒ 与残差无关，全部孤儿）
                         if (joinType == JoinType.LEFT || joinType == JoinType.FULL)
-                            outputIndexOrphan(leftCache, ls, buf, true);
+                            outputIndexOrphan(leftCache, null, ls, buf, true, false);
                     } else if (rightHas) {
                         // RIGHT/FULL: 右有左无 → 右孤儿
                         if (joinType == JoinType.RIGHT || joinType == JoinType.FULL)
-                            outputIndexOrphan(rightCache, rs, buf, false);
+                            outputIndexOrphan(rightCache, null, rs, buf, false, false);
                     }
                 }
                 buf.flushIfNeeded();
@@ -1343,14 +1598,52 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
         try { r.close(); } catch (Exception ignored) {}
     }
 
-    /** 从缓存的 batch 文件输出孤儿行（索引路径的 LEFT/RIGHT/FULL 孤儿） */
-    private void outputIndexOrphan(Map<Integer, VectorSchemaRoot> cache,
-                                   List<Segment> segs, JoinOutputBuffer buf,
-                                   boolean isLeft) {
+    /**
+     * 组级判定：这些 segment 里是否存在该侧残差为真的行（无残差 → true）。顺带把涉及批次的
+     * 掩码算好放进 {@code masks}（交叉配对 / 孤儿输出直接查，避免重复求值）。
+     */
+    private boolean anySegmentRowOk(Map<Integer, VectorSchemaRoot> cache, Map<Integer, boolean[]> masks,
+                                    List<Segment> segs, ExprEvaluator evaluator, String outName) {
+        if (evaluator == null) return true;
         for (Segment s : segs) {
             VectorSchemaRoot root = cache.get(s.batchIndex());
             if (root == null) continue;
+            boolean[] mask = maskFor(masks, s.batchIndex(), root, evaluator, outName);
+            if (mask == null) continue;
+            for (int r = s.startRow(); r < s.endRow(); r++) {
+                if (mask[r]) return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean[] maskFor(Map<Integer, boolean[]> masks, int batchIndex, VectorSchemaRoot root,
+                              ExprEvaluator evaluator, String outName) {
+        boolean[] m = masks.get(batchIndex);
+        if (m == null) {
+            m = evaluateResidualMask(evaluator, root, outName);
+            if (m != null) masks.put(batchIndex, m);
+        }
+        return m;
+    }
+
+    /**
+     * 从缓存的 batch 文件输出孤儿行（索引路径的 LEFT/RIGHT/FULL 孤儿）。
+     *
+     * @param masks      该侧残差掩码（按批文件下标；null = 无残差）
+     * @param anyOtherOk 对侧组内是否存在残差为真的行；false ⇒ 本组全部行都是孤儿（与本行 Mask 无关）
+     */
+    private void outputIndexOrphan(Map<Integer, VectorSchemaRoot> cache,
+                                   Map<Integer, boolean[]> masks,
+                                   List<Segment> segs, JoinOutputBuffer buf,
+                                   boolean isLeft, boolean anyOtherOk) {
+        for (Segment s : segs) {
+            VectorSchemaRoot root = cache.get(s.batchIndex());
+            if (root == null) continue;
+            boolean[] mask = masks == null ? null : masks.get(s.batchIndex());
             for (int ri = s.startRow(); ri < s.endRow(); ri++) {
+                boolean okHere = mask == null || mask[ri];
+                if (anyOtherOk && okHere) continue;   // 有匹配可能且本行通过 ⇒ 不是孤儿
                 if (isLeft) buf.appendLeftOrphanRow(root, ri);
                 else buf.appendRightOrphanRow(root, ri);
             }
@@ -1716,19 +2009,26 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
         /**
          * 直接从 loaded batch + segments 拷贝到输出缓冲，不分配临时 VectorSchemaRoot。
          * 跳过 extractRows + mergeRoots，消除 per-key 的向量分配/销毁开销。
+         *
+         * <p>{@code lMasks} / {@code rMasks} 是该侧 ON 残差的逐行掩码（按批文件下标；null = 无残差）：
+         * 只有两侧都通过的行对才是匹配对（与 {@link #crossJoinInBuffer} 同口径）。</p>
          */
         void appendCrossJoinSegments(Map<Integer, VectorSchemaRoot> leftLoaded,
-                                      List<Segment> lSegs,
+                                      List<Segment> lSegs, Map<Integer, boolean[]> lMasks,
                                       Map<Integer, VectorSchemaRoot> rightLoaded,
-                                      List<Segment> rSegs) {
+                                      List<Segment> rSegs, Map<Integer, boolean[]> rMasks) {
             for (Segment ls : lSegs) {
                 VectorSchemaRoot lRoot = leftLoaded.get(ls.batchIndex());
                 if (lRoot == null) continue;
+                boolean[] lMask = lMasks == null ? null : lMasks.get(ls.batchIndex());
                 for (int li = ls.startRow(); li < ls.endRow(); li++) {
+                    if (lMask != null && !lMask[li]) continue;
                     for (Segment rs : rSegs) {
                         VectorSchemaRoot rRoot = rightLoaded.get(rs.batchIndex());
                         if (rRoot == null) continue;
+                        boolean[] rMask = rMasks == null ? null : rMasks.get(rs.batchIndex());
                         for (int ri = rs.startRow(); ri < rs.endRow(); ri++) {
+                            if (rMask != null && !rMask[ri]) continue;
                             if (filled >= maxRows || bytes >= OUTPUT_BATCH_BYTES) flush();
                             if (outVectors.isEmpty()) initOutputVectors(lRoot, rRoot);
                             copyRow(lRoot, li, rRoot, ri);

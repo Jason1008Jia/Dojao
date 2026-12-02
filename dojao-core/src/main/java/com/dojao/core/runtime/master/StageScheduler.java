@@ -109,12 +109,8 @@ public final class StageScheduler {
             onRightFilter = blankToNull(onRightFilter);
             leftComputed = leftComputed == null ? List.of() : List.copyOf(leftComputed);
             rightComputed = rightComputed == null ? List.of() : List.copyOf(rightComputed);
-            // ON 单侧残差谓词只在 HashJoinOperator 内实现（SortMergeJoin 无匹配残差语义）：
-            // 选中 SORT_MERGE 时强制降级为 HASH，避免 Worker 侧执行时才发现不支持。
-            if ((onLeftFilter != null || onRightFilter != null)
-                    && algorithm == FragmentSpec.JoinAlgorithm.SORT_MERGE) {
-                algorithm = FragmentSpec.JoinAlgorithm.HASH;
-            }
+            // ON 单侧残差谓词与算法无关：HASH / SORT_MERGE 均在匹配阶段按同一语义求值
+            //（HashJoinOperator / SortMergeJoinOperator），算法保持调用方结论，不再强制降级。
         }
 
         private static String blankToNull(String s) { return s == null || s.isBlank() ? null : s; }

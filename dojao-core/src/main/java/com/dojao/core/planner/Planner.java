@@ -4021,13 +4021,14 @@ public final class Planner {
         //（RIGHT/FULL 必须补发「右行 + 左列全 NULL」）。表达式键合成列同样追加到左页末尾。
         declaredLeft = AbstractDistributedOperator.appendJoinKeyComputed(
                 declaredLeft, keys.leftComputed());
-        boolean sortMerge = localJoinUseSortMerge(keys, rightRel);
+        boolean sortMerge = localJoinUseSortMerge(rightRel);
         Operator join;
         String name;
         if (sortMerge) {
             join = new SortMergeJoinOperator(
                     leftPart, rightPart, leftKeys, rightKeys, jt,
-                    context.memoryLimit(), partitions, declaredRight, declaredLeft);
+                    context.memoryLimit(), partitions, declaredRight, declaredLeft,
+                    keys.onLeftFilter(), keys.onRightFilter());
             name = "SortMergeJoin[" + jt + ", " + leftKeys + "=" + rightKeys + "]";
         } else {
             join = new HashJoinOperator(
@@ -4069,7 +4070,7 @@ public final class Planner {
                 declaredRightFields(rightRel), keys.rightComputed());
         if (rightDeclared == null) return null;
         out = new ArrayList<>(out);
-        boolean hashLike = !localJoinUseSortMerge(keys, rightRel);
+        boolean hashLike = !localJoinUseSortMerge(rightRel);
         boolean inner = mapJoinType(ji.joinType()) == JoinType.INNER;
         for (Field rf : rightDeclared) {
             if (hashLike && inner && keys.rightKeys().contains(rf.getName())
@@ -4085,15 +4086,11 @@ public final class Planner {
      * 单机回退 join 是否改用可溢写的排序归并。
      *
      * <p>判据与分布式路径同源（{@link JoinDecider}）：只有 build 侧（右表）装不下才降级。
-     * 体量探不到（派生表 / 无统计）一律排序归并 —— 哈希超预算直接失败，排序归并只是慢一点。</p>
-     *
-     * <p>ON 单侧残差谓词只在 {@link HashJoinOperator} 的匹配阶段实现（排序归并无残差语义）→ 强制哈希。
-     * {@code query.join.algorithm} 逃生门同样生效。</p>
+     * 体量探不到（派生表 / 无统计）一律排序归并 —— 哈希超预算直接失败，排序归并只是慢一点。
+     * ON 单侧残差谓词在两种 join 内都有实现（{@link SortMergeJoinOperator} / {@link HashJoinOperator}
+     * 的匹配阶段同一语义），不再限制算法选择。{@code query.join.algorithm} 逃生门同样生效。</p>
      */
-    private boolean localJoinUseSortMerge(JoinKeys keys, LogicalPlan.ResolvedRelation rightRel) {
-        if (keys.hasOnFilters()) {
-            return false;
-        }
+    private boolean localJoinUseSortMerge(LogicalPlan.ResolvedRelation rightRel) {
         String forced = ResourceConfig.joinAlgorithm();
         if (forced != null && !forced.isBlank() && !"auto".equalsIgnoreCase(forced)) {
             return "sort_merge".equalsIgnoreCase(forced.trim());
@@ -4151,14 +4148,12 @@ public final class Planner {
         String leftFilter = relScanFilter(leftRel);
         String rightFilter = relScanFilter(rightRel);
         // ★ 规划期选型：大⋈大 → 排序归并，小(右)⋈大 → 广播，中⋈中 → 哈希（体量未知 → 排序归并，最保守）
+        // ON 单侧残差谓词与算法无关：HashJoin / SortMergeJoin 都在匹配阶段按同一语义求值
+        //（Worker 侧见 FragmentExecutor.localJoin），选型只看体量。
         FragmentSpec.JoinAlgorithm algorithm = chooseJoinAlgorithm(
                 leftRel.catalog(), leftRel.schema(), leftRel.table(), leftProbe, leftFilter,
                 rightRel.catalog(), rightRel.schema(), rightRel.table(), rightProbe, rightFilter,
                 jt, workers);
-        // ON 单侧残差谓词只在 HashJoinOperator 内实现（匹配阶段求值 + 孤儿行语义）→ 强制哈希。
-        if (keys.hasOnFilters()) {
-            algorithm = FragmentSpec.JoinAlgorithm.HASH;
-        }
         // 列裁剪下推到两侧扫描：列集 = 语法层 ColumnPruning 已裁剪的 relation 列（join 键必在其中）。
         // join 输出列序 = 「左扫描列 + 右扫描列」，与该列表严格一致（outputFields / 声明字段同源）。
         List<String> leftColumns = scanColumns(new ArrayList<>(leftRel.columns()), leftProbe, leftFilter);
@@ -12624,6 +12619,9 @@ public final class Planner {
             //   `u0.user_id = q1.q1_val` 变成 `user_id = q1_uid`）。两条路径都要补。
             leftNeed.addAll(sm.getLeftKeyColumns());
             rightNeed.addAll(sm.getRightKeyColumns());
+            // ON 单侧残差谓词引用的列必须保留（归并期逐批求值，缺列即运行期「表达式列不存在」）
+            leftNeed.addAll(sm.onLeftFilterColumns());
+            rightNeed.addAll(sm.onRightFilterColumns());
             return List.of(leftNeed, rightNeed);
         }
 

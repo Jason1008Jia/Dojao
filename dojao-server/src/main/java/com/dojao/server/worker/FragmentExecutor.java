@@ -938,13 +938,6 @@ public final class FragmentExecutor {
     private static Operator localJoin(PartitionedSource left, PartitionedSource right,
                                       FragmentSpec.JoinStep joinStep, boolean tagPartitionIds,
                                       int leftOwned, int rightOwned) {
-        boolean hasOnFilter = joinStep.onLeftFilter() != null || joinStep.onRightFilter() != null;
-        if (hasOnFilter && joinStep.algorithm() == FragmentSpec.JoinAlgorithm.SORT_MERGE) {
-            // 规划期必须为带 ON 残差谓词的 join 选 HASH（残差语义实现在 HashJoinOperator 内）。
-            throw new IllegalStateException(
-                    "SortMergeJoin 不支持 ON 单侧残差谓词，规划期应选 HASH：" + joinStep.onLeftFilter()
-                            + " / " + joinStep.onRightFilter());
-        }
         if (joinStep.algorithm() == FragmentSpec.JoinAlgorithm.SORT_MERGE) {
             SortMergeJoinOperator smj = new SortMergeJoinOperator(
                     new PartitionedSourceOperator(left, left.numPartitions()),
@@ -955,7 +948,8 @@ public final class FragmentExecutor {
                     // LEFT/FULL 要吐「左行 + 右列全 NULL」，没有右列类型就造不出来（曾静默 0 行）。
                     // 空 probe 侧（左表某分区一页未收）同理：RIGHT/FULL 要吐「右行 + 左列全 NULL」，
                     // 没有左列类型 SortMergeJoin 直接抛错、Hash 路径静默丢孤儿行。
-                    joinStep.declaredRightFields(), joinStep.declaredLeftFields());
+                    joinStep.declaredRightFields(), joinStep.declaredLeftFields(),
+                    joinStep.onLeftFilter(), joinStep.onRightFilter());
             // 按本片段实际拥有的桶数摊薄单槽阈值（须在 open 前）：只拥 1 个桶的片段不该按布局分区数除。
             smj.setBudgetPartitions(leftOwned, rightOwned);
             return smj;
