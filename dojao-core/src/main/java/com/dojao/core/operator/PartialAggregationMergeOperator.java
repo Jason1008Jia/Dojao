@@ -142,13 +142,13 @@ public final class PartialAggregationMergeOperator extends AbstractMeasurableOpe
             case "count" -> raw == null ? null : new long[]{((Number) raw).longValue()};
             // SUM partial = 该分区小计（BIGINT / DOUBLE / DECIMAL），用函数自身的精确加法合并
             case "sum" -> raw == null ? null : new Object[]{raw};
-            // MIN/MAX partial = 该分区极值（与输入同型），规范化后按函数口径比较
-            case "min", "max" -> {
+            // MIN/MAX/ANY partial = 该分区极值（与输入同型），规范化后按函数口径比较
+            case "min", "max", "any" -> {
                 Object v = MinMaxSupport.normalize(raw);
                 yield v == null ? null : new Object[]{v};
             }
             default -> throw new IllegalStateException(
-                    "不支持 partial 合并的聚合函数: " + name + "（仅 count / sum / min / max）");
+                    "不支持 partial 合并的聚合函数: " + name + "（仅 count / sum / min / max / any）");
         };
         if (partial != null) {
             ((AggregateFunction) fn).merge(state, partial);

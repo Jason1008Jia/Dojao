@@ -484,7 +484,8 @@ public class AggregationHashTable extends RowHashTable implements Slot {
     static ArrowType resultTypeFor(AggregationSpec spec, ArrowType inputType) {
         if (inputType != null && spec.aggregate() != null) {
             String fn = spec.aggregate().functionName();
-            if ("min".equals(fn) || "max".equals(fn)) {
+            // ANY/ANY_VALUE 与 MIN/MAX 同口径：输出类型 = 输入列类型（溢写状态列也要按此类型写回）
+            if ("min".equals(fn) || "max".equals(fn) || "any".equals(fn)) {
                 return inputType;
             }
             // DECIMAL 的 SUM/AVG 输出同族 DECIMAL（精度放宽），避免结果退化为浮点。
@@ -713,9 +714,10 @@ public class AggregationHashTable extends RowHashTable implements Slot {
                     vec.setValueCount(groupCount);
                     fields.add(f); vectors.add(vec);
                 }
-                case "min", "max" -> {
+                case "min", "max", "any" -> {
                     // 状态列类型 = 结果列类型：与输入列严格同型（数值保持 INT/FLOAT 原宽度；
                     // 时间戳 / 日期 / 字符串 / 布尔 / Decimal / 二进制）。溢写回读时按此类型还原。
+                    // ANY 与 MIN/MAX 同为 Object[]{单值} 状态、输出类型 = 输入类型，共用此列格式。
                     Field f = new Field(outName + "_s0", FieldType.nullable(outputType(si)), null);
                     FieldVector vec = createVector(f, allocator);
                     vec.allocateNew();
@@ -1471,8 +1473,9 @@ public class AggregationHashTable extends RowHashTable implements Slot {
                 }
                 yield new Object[]{pick};
             }
-            case "min", "max" -> {
-                // 溢写列类型可以是时间戳 / 日期 / 字符串 / 数值 —— 原样读回再规范化（数值 → Long/Double）
+            case "min", "max", "any" -> {
+                // 溢写列类型可以是时间戳 / 日期 / 字符串 / 数值 —— 原样读回再规范化（数值 → Long/Double）。
+                // ANY 与 MIN/MAX 同状态形态：Object[]{单值}。
                 Object val = root.getVector(startCol).getObject(row);
                 yield new Object[]{MinMaxSupport.normalize(val)};
             }

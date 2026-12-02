@@ -767,7 +767,7 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
     private static boolean isMinMax(AggregationSpec spec) {
         if (spec.aggregate() == null) return false;
         String fn = spec.aggregate().functionName();
-        return "min".equals(fn) || "max".equals(fn);
+        return "min".equals(fn) || "max".equals(fn) || "any".equals(fn);
     }
 
     /** SUM/AVG 的输出类型可能跟随输入（DECIMAL 输入 → Decimal 列），需以溢写状态列类型为准。 */
@@ -1996,8 +1996,9 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
                 }
                 yield new Object[]{pick};
             }
-            case "min", "max" -> {
-                // 状态列与输入列同型（时间戳 / 日期 / 字符串 / 数值…），原样读回再规范化
+            case "min", "max", "any" -> {
+                // 状态列与输入列同型（时间戳 / 日期 / 字符串 / 数值…），原样读回再规范化。
+                // ANY 与 MIN/MAX 同状态形态：Object[]{单值}。
                 Object val = root.getVector(startCol).getObject(row);
                 yield new Object[]{com.dojao.core.function.aggregate.MinMaxSupport.normalize(val)};
             }
