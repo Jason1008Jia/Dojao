@@ -85,7 +85,7 @@ import java.util.stream.Collectors;
  */
 public final class Planner {
 
-    private final PlanningContext context;
+    private PlanningContext context;
 
     /**
      * 顶层 LIMIT 的截断下推行数（= offset + limit；0 = 不下推）。由 {@link #withScanFetchRows}
@@ -1206,6 +1206,29 @@ public final class Planner {
      * 表函数 / UNNEST 有独立的行生成语义，不在物化范围内（调用方已提前识别）。</p>
      */
     private MaterializedCteScanOperator.PlannedBody planMaterializedBody(LogicalPlan body) {
+        // ★物化派生体必须按<b>全列</b>落盘：物化体内部的窗口/聚合/join 如果走分布式下沉，会在
+        //   下沉链里把 `SELECT e.*, c.x AS customer_id, …` 这类<b>非窗口/非键透传列</b>裁掉
+        //   （线上 FULL JOIN 右派生体物化后缺 customer_id → 外层 COALESCE(b.customer_id,…) 报
+        //   「物化 CTE 输出缺少列」）。物化体本来就是落盘供各引用点按需重放，正确性优先：
+        //   这里把整个物化体切到<b>本地规划</b>（distributed=false + 无 WorkerGateway），
+        //   本地窗口/聚合/join 都按「输入全列 + 新增列」透传，不会丢列。
+        PlanningContext saved = context;
+        context = localOnlyContext(saved);
+        try {
+            return planMaterializedBodyLocal(body);
+        } finally {
+            context = saved;
+        }
+    }
+
+    /** 派生一份「强制本地规划」的上下文：关闭分布式、去掉 WorkerGateway（扫描不派发）。 */
+    private static PlanningContext localOnlyContext(PlanningContext c) {
+        return new PlanningContext(c.connectorProvider(), c.joinAlgorithm(), c.memoryLimit(),
+                c.parallelism(), null, c.workerSelector(), c.workerHealthTimeoutMs(),
+                false, true);
+    }
+
+    private MaterializedCteScanOperator.PlannedBody planMaterializedBodyLocal(LogicalPlan body) {
         PhysicalNode node;
         List<LogicalPlan.SortItem> orderBy;
         Optional<Long> limit;

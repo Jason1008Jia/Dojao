@@ -1663,11 +1663,54 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
         private int filled;
         /** 当前输出批的逻辑字节累计（宽行 join 的第二重切批上界）。 */
         private long bytes;
+        /**
+         * 字节感知的输出批<b>行数</b>上界 —— 宽行 join 时远小于 {@link #OUTPUT_BATCH_SIZE}。
+         *
+         * <p>修复前所有输出列一律 {@code setInitialCapacity(OUTPUT_BATCH_SIZE=50000)}：7 表宽 join 的输出
+         * 有几十个变长列，每个变长列预分配 256KB offset + 8KB validity，一个 flush 批仅 offset 缓冲就
+         * 十几 MB，队列 8 页 × 多分区线程叠加后把算子分配器（{@code query.direct.limit}）打满 OOM。
+         * 这里按「字节预算 ÷ 每行字节」折成行数，宽行预分配行数骤降（与 {@link #crossJoinAndOutput} 同口径）。</p>
+         */
+        private int maxRows = OUTPUT_BATCH_SIZE;
 
         JoinOutputBuffer(int pid) {
             this.pid = pid;
             this.outVectors = new ArrayList<>();
             this.filled = 0;
+        }
+
+        /** 由「每行逻辑字节」把字节预算折成行数（封顶 {@link #OUTPUT_BATCH_SIZE}，至少 1 行）。 */
+        private int outputBatchRows(long estRowBytes) {
+            long perRow = Math.max(1L, estRowBytes);
+            return (int) Math.max(1L, Math.min(OUTPUT_BATCH_SIZE, OUTPUT_BATCH_BYTES / perRow));
+        }
+
+        /** 实际向量 → 每行字节（口径含 offset/validity，见 {@link RowAccumulator#averageRowBytes}）。 */
+        private static long estRowBytes(List<FieldVector> vecs, int rows) {
+            return RowAccumulator.averageRowBytes(vecs, rows);
+        }
+
+        /** 文件迭代器当前切片 → 每行字节（取当前切片各列向量的平均行宽）。 */
+        private static long estRowBytes(FileIterator it) {
+            List<FieldVector> vecs = new ArrayList<>(Math.max(1, it.cols()));
+            int rows = 0;
+            for (int c = 0; c < it.cols(); c++) {
+                FieldVector v = it.getVector(c);
+                if (v == null) continue;
+                vecs.add(v);
+                rows = Math.max(rows, v.getValueCount());
+            }
+            return vecs.isEmpty() ? 1L : RowAccumulator.averageRowBytes(vecs, Math.max(1, rows));
+        }
+
+        /** schema → 每行字节（变长列按 16B 数据 + 4B offset + 1B validity 保守估）。 */
+        private static long estRowBytesFromFields(List<Field> fields) {
+            long total = 0;
+            for (Field f : fields) {
+                int tw = RowAccumulator.typeWidthOf(f.getType());
+                total += tw > 0 ? tw + 1L : 1L + 4L + 16L;
+            }
+            return Math.max(1L, total);
         }
 
         /**
@@ -1686,7 +1729,7 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
                         VectorSchemaRoot rRoot = rightLoaded.get(rs.batchIndex());
                         if (rRoot == null) continue;
                         for (int ri = rs.startRow(); ri < rs.endRow(); ri++) {
-                            if (filled >= OUTPUT_BATCH_SIZE || bytes >= OUTPUT_BATCH_BYTES) flush();
+                            if (filled >= maxRows || bytes >= OUTPUT_BATCH_BYTES) flush();
                             if (outVectors.isEmpty()) initOutputVectors(lRoot, rRoot);
                             copyRow(lRoot, li, rRoot, ri);
                             bytes += RowAccumulator.rowBytes(lRoot.getFieldVectors(), li)
@@ -1711,10 +1754,13 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
             rCols = rRoot.getFieldVectors().size();
             lWidths = new int[lCols]; lTPs = new TransferPair[lCols]; lTpSrc = new FieldVector[lCols];
             rWidths = new int[rCols]; rTPs = new TransferPair[rCols]; rTpSrc = new FieldVector[rCols];
+            this.maxRows = outputBatchRows(
+                    estRowBytes(lRoot.getFieldVectors(), lRoot.getRowCount())
+                            + estRowBytes(rRoot.getFieldVectors(), rRoot.getRowCount()));
             for (int c = 0; c < lCols; c++) {
                 FieldVector src = lRoot.getVector(c);
                 FieldVector v = src.getField().createVector(allocator);
-                v.setInitialCapacity(OUTPUT_BATCH_SIZE); v.allocateNew();
+                v.setInitialCapacity(maxRows); v.allocateNew();
                 initValidityAllValid(v);
                 outVectors.add(v);
                 int tw = RowAccumulator.typeWidthOf(src.getField().getType());
@@ -1724,7 +1770,7 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
             for (int c = 0; c < rCols; c++) {
                 FieldVector src = rRoot.getVector(c);
                 FieldVector v = src.getField().createVector(allocator);
-                v.setInitialCapacity(OUTPUT_BATCH_SIZE); v.allocateNew();
+                v.setInitialCapacity(maxRows); v.allocateNew();
                 initValidityAllValid(v);
                 outVectors.add(v);
                 int tw = RowAccumulator.typeWidthOf(src.getField().getType());
@@ -1745,10 +1791,11 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
             rCols = right.cols();
             lWidths = new int[lCols]; lTPs = new TransferPair[lCols]; lTpSrc = new FieldVector[lCols];
             rWidths = new int[rCols]; rTPs = new TransferPair[rCols]; rTpSrc = new FieldVector[rCols];
+            this.maxRows = outputBatchRows(estRowBytes(left) + estRowBytes(right));
             for (int c = 0; c < lCols; c++) {
                 FieldVector src = left.getVector(c);
                 FieldVector v = src.getField().createVector(allocator);
-                v.setInitialCapacity(OUTPUT_BATCH_SIZE); v.allocateNew();
+                v.setInitialCapacity(maxRows); v.allocateNew();
                 initValidityAllValid(v);
                 outVectors.add(v);
                 int tw = RowAccumulator.typeWidthOf(src.getField().getType());
@@ -1758,7 +1805,7 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
             for (int c = 0; c < rCols; c++) {
                 FieldVector src = right.getVector(c);
                 FieldVector v = src.getField().createVector(allocator);
-                v.setInitialCapacity(OUTPUT_BATCH_SIZE); v.allocateNew();
+                v.setInitialCapacity(maxRows); v.allocateNew();
                 initValidityAllValid(v);
                 outVectors.add(v);
                 int tw = RowAccumulator.typeWidthOf(src.getField().getType());
@@ -1777,10 +1824,11 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
             rCols = rightSchema.getFields().size();
             lWidths = new int[lCols]; lTPs = new TransferPair[lCols]; lTpSrc = new FieldVector[lCols];
             rWidths = new int[rCols]; rTPs = new TransferPair[rCols]; rTpSrc = new FieldVector[rCols];
+            this.maxRows = outputBatchRows(estRowBytes(left) + estRowBytesFromFields(rightSchema.getFields()));
             for (int c = 0; c < lCols; c++) {
                 FieldVector src = left.getVector(c);
                 FieldVector v = src.getField().createVector(allocator);
-                v.setInitialCapacity(OUTPUT_BATCH_SIZE); v.allocateNew();
+                v.setInitialCapacity(maxRows); v.allocateNew();
                 initValidityAllValid(v);
                 outVectors.add(v);
                 int tw = RowAccumulator.typeWidthOf(src.getField().getType());
@@ -1790,7 +1838,7 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
             for (int c = 0; c < rCols; c++) {
                 Field f = rightSchema.getFields().get(c);
                 FieldVector v = f.createVector(allocator);
-                v.setInitialCapacity(OUTPUT_BATCH_SIZE); v.allocateNew();
+                v.setInitialCapacity(maxRows); v.allocateNew();
                 initValidityAllValid(v);
                 outVectors.add(v);
                 rWidths[c] = RowAccumulator.typeWidthOf(f.getType());
@@ -1802,10 +1850,11 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
             rCols = right.cols();
             lWidths = new int[lCols]; lTPs = new TransferPair[lCols]; lTpSrc = new FieldVector[lCols];
             rWidths = new int[rCols]; rTPs = new TransferPair[rCols]; rTpSrc = new FieldVector[rCols];
+            this.maxRows = outputBatchRows(estRowBytesFromFields(leftSchema.getFields()) + estRowBytes(right));
             for (int c = 0; c < lCols; c++) {
                 Field f = leftSchema.getFields().get(c);
                 FieldVector v = f.createVector(allocator);
-                v.setInitialCapacity(OUTPUT_BATCH_SIZE); v.allocateNew();
+                v.setInitialCapacity(maxRows); v.allocateNew();
                 initValidityAllValid(v);
                 outVectors.add(v);
                 lWidths[c] = RowAccumulator.typeWidthOf(f.getType());
@@ -1813,7 +1862,7 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
             for (int c = 0; c < rCols; c++) {
                 FieldVector src = right.getVector(c);
                 FieldVector v = src.getField().createVector(allocator);
-                v.setInitialCapacity(OUTPUT_BATCH_SIZE); v.allocateNew();
+                v.setInitialCapacity(maxRows); v.allocateNew();
                 initValidityAllValid(v);
                 outVectors.add(v);
                 int tw = RowAccumulator.typeWidthOf(src.getField().getType());
@@ -1823,7 +1872,7 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
         }
 
         void appendMatchedRow(FileIterator left, int li, FileIterator right, int ri) {
-            if (filled >= OUTPUT_BATCH_SIZE || bytes >= OUTPUT_BATCH_BYTES) flush();
+            if (filled >= maxRows || bytes >= OUTPUT_BATCH_BYTES) flush();
             if (outVectors.isEmpty()) initOutputVectors(left, right);
             copyRow(left, li, right, ri);
             fixMatchedJoinKeys(filled);
@@ -1832,7 +1881,7 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
         }
 
         void appendLeftOrphanRow(FileIterator left, int li) {
-            if (filled >= OUTPUT_BATCH_SIZE || bytes >= OUTPUT_BATCH_BYTES) flush();
+            if (filled >= maxRows || bytes >= OUTPUT_BATCH_BYTES) flush();
             if (outVectors.isEmpty()) initFromLeft(left);
             for (int c = 0; c < lCols; c++)
                 copyCell(left.getVector(c), outVectors.get(c), lWidths[c], li, lTPs, lTpSrc, c);
@@ -1842,7 +1891,7 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
         }
 
         void appendRightOrphanRow(FileIterator right, int ri) {
-            if (filled >= OUTPUT_BATCH_SIZE || bytes >= OUTPUT_BATCH_BYTES) flush();
+            if (filled >= maxRows || bytes >= OUTPUT_BATCH_BYTES) flush();
             if (outVectors.isEmpty()) initFromRight(right);
             for (int c = 0; c < lCols; c++) outVectors.get(c).setNull(filled);
             for (int c = 0; c < rCols; c++)
@@ -1903,7 +1952,7 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
 
         void appendMatchedRow(VectorSchemaRoot lRoot, int li,
                               VectorSchemaRoot rRoot, int ri) {
-            if (filled >= OUTPUT_BATCH_SIZE || bytes >= OUTPUT_BATCH_BYTES) flush();
+            if (filled >= maxRows || bytes >= OUTPUT_BATCH_BYTES) flush();
             if (outVectors.isEmpty()) initOutputVectors(lRoot, rRoot);
             copyRow(lRoot, li, rRoot, ri);
             fixMatchedJoinKeys(filled);
@@ -1938,7 +1987,7 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
         }
 
         void appendLeftOrphanRow(VectorSchemaRoot lRoot, int li) {
-            if (filled >= OUTPUT_BATCH_SIZE || bytes >= OUTPUT_BATCH_BYTES) flush();
+            if (filled >= maxRows || bytes >= OUTPUT_BATCH_BYTES) flush();
             if (outVectors.isEmpty()) initFromLeft(lRoot);
             for (int c = 0; c < lCols; c++)
                 copyCell(lRoot.getVector(c), outVectors.get(c), lWidths[c], li, lTPs, lTpSrc, c);
@@ -1949,7 +1998,7 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
         }
 
         void appendRightOrphanRow(VectorSchemaRoot rRoot, int ri) {
-            if (filled >= OUTPUT_BATCH_SIZE || bytes >= OUTPUT_BATCH_BYTES) flush();
+            if (filled >= maxRows || bytes >= OUTPUT_BATCH_BYTES) flush();
             if (outVectors.isEmpty()) initFromRight(rRoot);
             // 左侧列设为 NULL
             for (int c = 0; c < lCols; c++) outVectors.get(c).setNull(filled);
@@ -1965,10 +2014,13 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
             rCols = rightSchema.getFields().size();
             lWidths = new int[lCols]; lTPs = new TransferPair[lCols]; lTpSrc = new FieldVector[lCols];
             rWidths = new int[rCols]; rTPs = new TransferPair[rCols]; rTpSrc = new FieldVector[rCols];
+            this.maxRows = outputBatchRows(
+                    estRowBytes(lRoot.getFieldVectors(), lRoot.getRowCount())
+                            + estRowBytesFromFields(rightSchema.getFields()));
             for (int c = 0; c < lCols; c++) {
                 FieldVector src = lRoot.getVector(c);
                 FieldVector v = src.getField().createVector(allocator);
-                v.setInitialCapacity(OUTPUT_BATCH_SIZE); v.allocateNew();
+                v.setInitialCapacity(maxRows); v.allocateNew();
                 initValidityAllValid(v);
                 outVectors.add(v);
                 int tw = RowAccumulator.typeWidthOf(src.getField().getType());
@@ -1978,7 +2030,7 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
             for (int c = 0; c < rCols; c++) {
                 Field f = rightSchema.getFields().get(c);
                 FieldVector v = f.createVector(allocator);
-                v.setInitialCapacity(OUTPUT_BATCH_SIZE); v.allocateNew();
+                v.setInitialCapacity(maxRows); v.allocateNew();
                 initValidityAllValid(v);
                 outVectors.add(v);
                 rWidths[c] = RowAccumulator.typeWidthOf(f.getType());
@@ -1991,10 +2043,13 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
             rCols = rRoot.getFieldVectors().size();
             lWidths = new int[lCols]; lTPs = new TransferPair[lCols]; lTpSrc = new FieldVector[lCols];
             rWidths = new int[rCols]; rTPs = new TransferPair[rCols]; rTpSrc = new FieldVector[rCols];
+            this.maxRows = outputBatchRows(
+                    estRowBytesFromFields(leftSchema.getFields())
+                            + estRowBytes(rRoot.getFieldVectors(), rRoot.getRowCount()));
             for (int c = 0; c < lCols; c++) {
                 Field f = leftSchema.getFields().get(c);
                 FieldVector v = f.createVector(allocator);
-                v.setInitialCapacity(OUTPUT_BATCH_SIZE); v.allocateNew();
+                v.setInitialCapacity(maxRows); v.allocateNew();
                 initValidityAllValid(v);
                 outVectors.add(v);
                 lWidths[c] = RowAccumulator.typeWidthOf(f.getType());
@@ -2002,7 +2057,7 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
             for (int c = 0; c < rCols; c++) {
                 FieldVector src = rRoot.getVector(c);
                 FieldVector v = src.getField().createVector(allocator);
-                v.setInitialCapacity(OUTPUT_BATCH_SIZE); v.allocateNew();
+                v.setInitialCapacity(maxRows); v.allocateNew();
                 initValidityAllValid(v);
                 outVectors.add(v);
                 int tw = RowAccumulator.typeWidthOf(src.getField().getType());
@@ -2012,7 +2067,7 @@ public class SortMergeJoinOperator extends AbstractMeasurableOperator implements
         }
 
         void flushIfNeeded() {
-            if (filled >= OUTPUT_BATCH_SIZE || bytes >= OUTPUT_BATCH_BYTES) flush();
+            if (filled >= maxRows || bytes >= OUTPUT_BATCH_BYTES) flush();
         }
 
         void flush() {
