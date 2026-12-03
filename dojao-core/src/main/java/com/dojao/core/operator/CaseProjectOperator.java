@@ -10,6 +10,7 @@ import com.dojao.core.operator.expr.ExprTypeInference;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.BaseVariableWidthVector;
 import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.BitVector;
 import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.Float8Vector;
@@ -204,6 +205,51 @@ public final class CaseProjectOperator extends AbstractMeasurableOperator {
             //   （8.076270371E9），且大整数超过 2^53 后直接丢精度。
             if (declared instanceof ArrowType.Int) {
                 BigIntVector v = new BigIntVector(derivedColumn, allocator);
+                v.allocateNew(rowCount);
+                Map<String, Integer> idx = ExprEvaluator.indexOf(root);
+                for (int r = 0; r < rowCount; r++) {
+                    Object x = evalValue(root, r, idx);
+                    if (x == null) v.setNull(r);
+                    else AbstractSpillableOperator.setVectorValue(v, r, x);
+                }
+                v.setValueCount(rowCount);
+                return v;
+            }
+            // ★字符串派生列（CASE WHEN ... THEN 字符串列 / 字符串函数）：按<b>静态类型</b>建 VarChar
+            //   向量，绝不能靠「本页实际值是否数值」猜 —— 全 NULL 页会把 numericOnly 误判成 true 而建
+            //   Float8，列型随页漂移；下游聚合按首见页类型解析（Float8）后溢写字符串状态为 DOUBLE，
+            //   回读 "en" 时 toDoubleValue → NumberFormatException。
+            if (declared instanceof ArrowType.Utf8) {
+                VarCharVector v = new VarCharVector(derivedColumn, allocator);
+                v.allocateNew(rowCount);
+                Map<String, Integer> idx = ExprEvaluator.indexOf(root);
+                for (int r = 0; r < rowCount; r++) {
+                    Object x = evalValue(root, r, idx);
+                    if (x == null) v.setNull(r);
+                    else if (x instanceof byte[] b) v.setSafe(r, b);
+                    else v.setSafe(r, ExprEvaluator.string(x).getBytes(StandardCharsets.UTF_8));
+                }
+                v.setValueCount(rowCount);
+                return v;
+            }
+            // ★布尔派生列：与 Int / Utf8 同理，必须按静态类型建 BitVector。旧逻辑落进 numericOnly
+            //   运行时判定，Boolean 不满足 `!(x instanceof Number) && !(x instanceof Boolean)`，恒被判
+            //   成「数值页」→ 建成 Float8，布尔 CASE 结果列型漂移且值被 0/1 的 double 取代。
+            if (declared instanceof ArrowType.Bool) {
+                BitVector v = new BitVector(derivedColumn, allocator);
+                v.allocateNew(rowCount);
+                Map<String, Integer> idx = ExprEvaluator.indexOf(root);
+                for (int r = 0; r < rowCount; r++) {
+                    Object x = evalValue(root, r, idx);
+                    if (x == null) v.setNull(r);
+                    else AbstractSpillableOperator.setVectorValue(v, r, x);
+                }
+                v.setValueCount(rowCount);
+                return v;
+            }
+            // ★浮点派生列：显式按静态类型建 Float8，避免全 NULL 首见页与数值页之间出现任何口径分叉。
+            if (declared instanceof ArrowType.FloatingPoint) {
+                Float8Vector v = new Float8Vector(derivedColumn, allocator);
                 v.allocateNew(rowCount);
                 Map<String, Integer> idx = ExprEvaluator.indexOf(root);
                 for (int r = 0; r < rowCount; r++) {

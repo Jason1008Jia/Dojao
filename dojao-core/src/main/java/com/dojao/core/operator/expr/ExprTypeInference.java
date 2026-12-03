@@ -99,9 +99,19 @@ public final class ExprTypeInference {
             case "coalesce", "nvl", "ifnull", "if_null", "greatest", "least" -> mergeAll(args, fields);
             case "if" -> args.size() == 3 ? mergeArgs(args.get(1), args.get(2), fields) : null;
             case "nullif" -> args.size() == 2 ? infer(args.get(0), fields) : null;
-            // 数值常用函数：abs 保持操作数数值类型；hash 恒 long（CryptoFunctions）。
-            case "abs" -> args.size() == 1 ? numericOperandType(args.get(0), fields) : null;
+            // 数值常用函数：abs 保持操作数数值类型（但 DECIMAL 在运行期也会转 double，见
+            // ExprBuiltins.abs —— 声明成 Float8 才与 Worker 实际页一致）；hash 恒 long。
+            case "abs" -> {
+                ArrowType a = args.size() == 1 ? numericOperandType(args.get(0), fields) : null;
+                yield a instanceof ArrowType.Decimal ? FLOAT8 : a;
+            }
             case "hash" -> INT64;
+            // ExprBuiltins 的整数返回函数（year/month/day/date/floor/ceil/length ...）：
+            // 运行期一律 Long。若不在此声明，ExprEvaluator 会退回按页值判定 —— 全 NULL 页落
+            // Int64、有值页落 Float8，列型跨页漂移。round(x) 为 Long，round(x, n) 为 Double。
+            case "year", "month", "day", "date", "floor", "ceil", "ceiling",
+                 "length", "char_length", "character_length" -> INT64;
+            case "round" -> args.size() == 1 ? INT64 : FLOAT8;
             // 结果恒为字符串的内置标量函数（ScalarEvaluator 按 Java String 结果建 Utf8 向量）：
             // CTAS scan-sink 需要据静态类型先建目标表，故在这里补全（其余函数仍返回 null → 回退）。
             case "get_json_object", "json_extract", "parse_url",

@@ -38,13 +38,16 @@ import java.util.Set;
 /**
  * 通用标量表达式求值器 —— 对 {@link ExprNode} 在一个 batch 上逐行求值，产出结果列。
  *
- * <p>表达式结果类型跨行统一（关键：分组键须类型稳定，否则同值跨行落入不同哈希桶）：
- * 任一行出现字符串 → Utf8；否则任一行为浮点 → Float8；否则任一行为 BigDecimal → Decimal；
- * 否则任一行整数 → Int64；否则仅布尔 → Bool。数值/布尔与字符串混排时按字符串
- * 输出（数值 toString，对齐 MySQL CASE 字符串分支的隐性强转）。全 NULL（本批无任何非空值）时
- * 无法由数据判定类型，改按<b>表达式静态类型</b>推断：字符串语义的表达式（字符串字面量 / 字符串列 /
- * 字符串返回函数 / CAST 成文本 / 含字符串分支的 CASE）→ Utf8，其余沿用历史 Int64 兜底。这保证
- * {@code SELECT concat('a', NULL)} 这类恒 NULL 的字符串表达式输出 Utf8 而非 Int64。</p>
+ * <p>表达式结果类型<b>静态优先</b>（关键：分组键须类型稳定，否则同值跨行落入不同哈希桶）：
+ * 先用 {@link ExprTypeInference} 按表达式结构推断 Int64 / Float8 / Decimal / Bool / Utf8 / List，
+ * 推断得出就<b>恒定按该类型</b>建向量 —— 绝不因某一页恰好全 NULL 或恰好落到数值兜底而改型。
+ * 只有静态推断不出（未注册标量、部分函数）时，才退回历史口径按本页值判定：任一行字符串 → Utf8；
+ * 否则浮点 → Float8；否则 BigDecimal → Decimal；否则整数 → Int64；否则布尔 → Bool；整批全 NULL
+ * 再按 {@link #staticNullKind} 的确定信息兜底。</p>
+ *
+ * <p>这保证 {@code COALESCE(字符串列, 0)} / {@code CASE WHEN ... THEN 1 ELSE 'a' END} 这类混排
+ * 表达式在字符串页与数值页之间类型不横跳，也保证 {@code concat('a', NULL)} 这类恒 NULL 的字符串
+ * 表达式输出 Utf8 而非 Int64。</p>
  *
  * <p>函数解析：先在 {@link ExprBuiltins}（内置）找，找不到回退 {@link ScalarFunctionRegistry}
  * （用户注册标量 / 后端加载），与现有 ScalarProject 同一注册表。</p>
@@ -149,12 +152,52 @@ public final class ExprEvaluator {
         }
         FieldVector out;
         int decimalScale = 0;
-        if (anyList) out = listVector(outputName, allocator);
-        else if (anyStr) out = new VarCharVector(outputName, allocator);
-        else if (anyFloat) out = new Float8Vector(outputName, allocator);
-        else if (anyDecimal) {
-            // ★DECIMAL 结果必须落 Decimal64/128 向量（而不是 Float8）：否则「0.30」在输出端
-            //   又变回 0.30000000000000004 / 科学计数法。scale 取各值最大小数位，所有值按此定标。
+        // ★静态类型优先：CASE/COALESCE/混合分支等表达式必须按静态推断的类型建向量，否则
+        //   「字符串页 → Utf8、数值页 → Int64」会随页漂移（分组键同值跨页落入不同哈希桶）。
+        //   静态推断不出（未知函数 / 未注册标量等）才退回按本页值判定（下方旧口径）。
+        ArrowType staticType = inferStaticType(root, indexOf);
+        // LIST 结果无法用 Utf8 表示：ExprTypeInference 把「非标量」列/表达式保守归为 Utf8，
+        // 但数组列 / split / CASE 含数组分支在运行期必须落 ListVector。静态规则判出 LIST 时
+        // 以 LIST 为准（含「全 NULL 首见页」—— staticNullKind 对数组列恒返回 LIST）。
+        if (staticType instanceof ArrowType.Utf8
+                && staticNullKind(node, root, indexOf) == NullKind.LIST) {
+            staticType = ArrowType.List.INSTANCE;
+        }
+        if (staticType instanceof ArrowType.List) {
+            out = listVector(outputName, allocator);
+        } else if (staticType instanceof ArrowType.Utf8) {
+            out = new VarCharVector(outputName, allocator);
+        } else if (staticType instanceof ArrowType.FloatingPoint) {
+            out = new Float8Vector(outputName, allocator);
+        } else if (staticType instanceof ArrowType.Int) {
+            out = new BigIntVector(outputName, allocator);
+        } else if (staticType instanceof ArrowType.Bool) {
+            out = new BitVector(outputName, allocator);
+        } else if (staticType instanceof ArrowType.Decimal d) {
+            // DECIMAL：静态定为 Decimal（而不是被混排数值误判成 Float8），但 scale/precision
+            // 以本页实际值为准向上放宽，避免静态 (p,s) 小于实际值导致截断丢精度。
+            decimalScale = d.getScale();
+            int precision = d.getPrecision();
+            for (Object v : results) {
+                if (v instanceof BigDecimal bd) {
+                    decimalScale = Math.max(decimalScale, bd.scale());
+                    precision = Math.max(precision,
+                            bd.setScale(decimalScale, RoundingMode.HALF_UP).precision());
+                } else if (v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte) {
+                    precision = Math.max(precision, BigDecimal.valueOf(((Number) v).longValue())
+                            .setScale(decimalScale, RoundingMode.HALF_UP).precision());
+                }
+            }
+            decimalScale = Math.max(0, Math.min(decimalScale, 38));
+            out = new DecimalVector(outputName, allocator, Math.min(precision, 38), decimalScale);
+        } else if (anyList) {
+            out = listVector(outputName, allocator);
+        } else if (anyStr) {
+            out = new VarCharVector(outputName, allocator);
+        } else if (anyFloat) {
+            out = new Float8Vector(outputName, allocator);
+        } else if (anyDecimal) {
+            // 数据驱动 DECIMAL（静态推断不出时的旧口径）：scale 取各值最大小数位。
             for (Object v : results) {
                 if (v instanceof BigDecimal bd) decimalScale = Math.max(decimalScale, bd.scale());
             }
@@ -169,10 +212,11 @@ public final class ExprEvaluator {
                 }
             }
             out = new DecimalVector(outputName, allocator, Math.min(precision, 38), decimalScale);
-        }
-        else if (anyInt) out = new BigIntVector(outputName, allocator);
-        else if (anyBool) out = new BitVector(outputName, allocator);
-        else {
+        } else if (anyInt) {
+            out = new BigIntVector(outputName, allocator);
+        } else if (anyBool) {
+            out = new BitVector(outputName, allocator);
+        } else {
             // 整批全 NULL：类型只能由<b>静态信息</b>推断。数值 CAST（`CAST(NULL AS DOUBLE)`）
             // 若落回 Int64 兜底，UNION ALL 与 DOUBLE 兄弟分支比较时会被判「类型不一致」
             // （压测缺陷 4），且 CTAS 会把该列建成 BIGINT。
@@ -242,6 +286,40 @@ public final class ExprEvaluator {
         Field child = new Field("item", FieldType.nullable(ArrowType.Utf8.INSTANCE), null);
         Field field = new Field(name, FieldType.nullable(ArrowType.List.INSTANCE), List.of(child));
         return field.createVector(allocator);
+    }
+
+    // ==================== 结果向量的静态类型推断 ====================
+
+    /**
+     * 表达式结果列的静态 Arrow 类型（{@code null} = 不可静态推断，调用方回退按值判定）。
+     *
+     * <p>★这是「派生列类型稳定」的总收口：向量类型必须由<b>表达式结构</b>决定，而不是由某一页
+     * 恰好出现了什么值决定。否则 {@code COALESCE(字符串列, 0)} / {@code CASE WHEN ... THEN 1
+     * ELSE 'a' END} 这类表达式在「字符串页 → Utf8、数值页 → Int64」之间横跳：分组键同值跨页
+     * 落入不同哈希桶、下游按上页 schema 解码下一批数据会静默错值，聚合也会据漂移后的输入类型
+     * 错配溢写状态列（如把字符串 {@code "en"} 按 DOUBLE 回读）。</p>
+     *
+     * <p>列名大小写按 {@link #indexOf} 的口径做兜底（精确 → 小写 → 大写），与逐行求值一致。</p>
+     */
+    private ArrowType inferStaticType(VectorSchemaRoot root, Map<String, Integer> indexOf) {
+        Map<String, Field> fields = new HashMap<>();
+        for (Field f : root.getSchema().getFields()) {
+            String name = f.getName();
+            fields.putIfAbsent(name, f);
+            fields.putIfAbsent(name.toLowerCase(Locale.ROOT), f);
+            fields.putIfAbsent(name.toUpperCase(Locale.ROOT), f);
+        }
+        ArrowType t = ExprTypeInference.infer(node, fields);
+        if (t != null) return t;
+        // 类型推断表未覆盖的表达式（如 upper/trim 等字符串函数）→ 退回「全 NULL 静态兜底」
+        // 中<b>确定</b>的类别。只取 STRING / LIST / BIT：数值类别（BIGINT/DOUBLE）不能在此兜底，
+        // 因为 staticNullKind 取「首个非空分支」，不合并 Int+Float 分支，可能把浮点误定成整数。
+        return switch (staticNullKind(node, root, indexOf)) {
+            case STRING -> ArrowType.Utf8.INSTANCE;
+            case LIST -> ArrowType.List.INSTANCE;
+            case BIT -> ArrowType.Bool.INSTANCE;
+            default -> null;
+        };
     }
 
     // ==================== 全 NULL 结果的静态类型推断 ====================
