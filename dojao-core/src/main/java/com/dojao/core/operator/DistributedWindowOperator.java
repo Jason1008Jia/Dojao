@@ -209,7 +209,7 @@ public class DistributedWindowOperator extends AbstractDistributedOperator
         StageScheduler.DistributedStage stage = reshuffle == null
                 ? StageScheduler.planWindowChain(queryId, workers, numPartitions, effective, windowSteps, probe)
                 : StageScheduler.planWindowChain(queryId, workers, numPartitions, effective, windowSteps, probe,
-                        reshuffle, null);
+                        reshuffle, null, terminalTailFilter);
 
         // 先 Consumer（同步注册接收端）后 Producer（发送端）—— 发送方 push 前所有接收端就绪
         List<FragmentSpec> consumers = withTerminal(stage.consumers());   // 分布式写 SinkStep + top-N 截断尾

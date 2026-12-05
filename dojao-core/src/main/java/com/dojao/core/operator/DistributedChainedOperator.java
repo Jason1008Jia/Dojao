@@ -68,6 +68,11 @@ public class DistributedChainedOperator extends AbstractDistributedOperator
      * {@code build side too large} fail-fast。算法必须随链式片段一起下发。</p>
      */
     private final FragmentSpec.JoinAlgorithm joinAlgorithm;
+    /**
+     * join 输出上的残余 WHERE（跨表 / 反连接保留侧谓词，可 null）：Worker 在本地 join
+     * （含外连接消歧副本）之后、按窗口键重分区之前逐行执行。
+     */
+    private final String postJoinFilter;
 
     public DistributedChainedOperator(String queryId,
                                       String leftCatalog, String leftSchema, String leftTable, List<String> leftKeys,
@@ -163,6 +168,24 @@ public class DistributedChainedOperator extends AbstractDistributedOperator
                                       List<String> leftColumns, List<String> rightColumns,
                                       List<FragmentSpec.JoinAlias> outputAliases,
                                       FragmentSpec.JoinAlgorithm joinAlgorithm) {
+        this(queryId, leftCatalog, leftSchema, leftTable, leftKeys,
+                rightCatalog, rightSchema, rightTable, rightKeys, joinType, memoryLimit, numPartitions,
+                gateway, leftProbe, rightProbe, workers, followUp, windowChain,
+                leftFilter, rightFilter, leftColumns, rightColumns, outputAliases, joinAlgorithm, null);
+    }
+
+    /** 全参构造 + <b>join 输出残余 WHERE</b>（Worker 在 join/别名之后、窗口重分区之前执行）。 */
+    public DistributedChainedOperator(String queryId,
+                                      String leftCatalog, String leftSchema, String leftTable, List<String> leftKeys,
+                                      String rightCatalog, String rightSchema, String rightTable, List<String> rightKeys,
+                                      JoinType joinType, long memoryLimit, int numPartitions,
+                                      WorkerGateway gateway, DojaoConnector leftProbe, DojaoConnector rightProbe,
+                                      List<WorkerRegistration> workers, FragmentSpec.FollowUp followUp,
+                                      List<FragmentSpec.WindowStep> windowChain,
+                                      String leftFilter, String rightFilter,
+                                      List<String> leftColumns, List<String> rightColumns,
+                                      List<FragmentSpec.JoinAlias> outputAliases,
+                                      FragmentSpec.JoinAlgorithm joinAlgorithm, String postJoinFilter) {
         super("DistributedChained", queryId, numPartitions, gateway, workers);
         this.leftCatalog = leftCatalog;
         this.leftSchema = leftSchema;
@@ -184,10 +207,34 @@ public class DistributedChainedOperator extends AbstractDistributedOperator
         this.rightColumns = rightColumns;
         this.outputAliases = outputAliases == null ? List.of() : List.copyOf(outputAliases);
         this.joinAlgorithm = joinAlgorithm == null ? FragmentSpec.JoinAlgorithm.HASH : joinAlgorithm;
+        this.postJoinFilter = postJoinFilter == null || postJoinFilter.isBlank() ? null : postJoinFilter;
     }
 
     /** 当前链式舞台下发的 join 算法（诊断 / 探针）。 */
     public FragmentSpec.JoinAlgorithm joinAlgorithm() { return joinAlgorithm; }
+
+    /** join 输出残余 WHERE（null = 无；诊断 / 探针）。 */
+    public String postJoinFilter() { return postJoinFilter; }
+
+    // ==================== 只读访问（聚合→窗口重建 / 诊断） ====================
+
+    public String leftCatalog() { return leftCatalog; }
+    public String leftSchema() { return leftSchema; }
+    public String leftTable() { return leftTable; }
+    public List<String> leftKeys() { return leftKeys; }
+    public DojaoConnector leftProbe() { return leftProbe; }
+    public String leftFilter() { return leftFilter; }
+    public String rightCatalog() { return rightCatalog; }
+    public String rightSchema() { return rightSchema; }
+    public String rightTable() { return rightTable; }
+    public List<String> rightKeys() { return rightKeys; }
+    public DojaoConnector rightProbe() { return rightProbe; }
+    public String rightFilter() { return rightFilter; }
+    public JoinType joinType() { return joinType; }
+    public long memoryLimit() { return memoryLimit; }
+    /** 两侧基表实际扫描的列集（null/空 = 读全列）。 */
+    public List<String> firstColumns() { return leftColumns; }
+    public List<String> rightColumns() { return rightColumns; }
 
     /** EXPLAIN 明细：两侧扫描 + join 算法 / 连接键 + 同 key 后续计算（聚合 / 窗口）。 */
     @Override
@@ -223,6 +270,10 @@ public class DistributedChainedOperator extends AbstractDistributedOperator
                     + " functions=" + win.functions().stream()
                             .map(f -> f.type() + " AS " + f.outputColumn()).toList());
         }
+        if (postJoinFilter != null) {
+            out.add("post-join filter: " + postJoinFilter
+                    + " (executed on worker after join, before window repartition)");
+        }
         out.add("algorithm: " + JoinExplain.distributed(joinAlgorithm, memoryLimit, numPartitions)
                 + "（本地每分区 join，join 与后续计算之间零二次交换）");
         return out;
@@ -240,7 +291,7 @@ public class DistributedChainedOperator extends AbstractDistributedOperator
                     rightCatalog, rightSchema, rightTable, rightKeys,
                     joinType, memoryLimit, leftProbe, rightProbe, windowChain,
                     leftFilter, rightFilter, leftColumns, rightColumns, outputAliases,
-                    terminalReshuffleAggregate, joinAlgorithm);
+                    terminalReshuffleAggregate, terminalTailFilter, joinAlgorithm, postJoinFilter);
 
             List<FragmentSpec> fragments = withTerminal(stage.fragments());   // 仅终端组挂 sink / top-N
             for (FragmentSpec fragment : fragments) {

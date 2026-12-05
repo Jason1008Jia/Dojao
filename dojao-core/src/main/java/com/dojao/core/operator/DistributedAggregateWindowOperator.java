@@ -286,23 +286,25 @@ public class DistributedAggregateWindowOperator extends AbstractDistributedOpera
                     ? StageScheduler.planAggregateWindow(
                             queryId, workers, numPartitions, effective,
                             groupKeys, aggregations, caseProjections, memoryLimit, probe,
-                            first, havingFilter, groupKeyExpressions, tailAggregate)
+                            first, havingFilter, groupKeyExpressions, tailAggregate, terminalTailFilter)
                     : StageScheduler.planAggregateWindowChain(
                             queryId, workers, numPartitions, effective,
                             groupKeys, aggregations, caseProjections, memoryLimit, probe, windowSteps,
-                            havingFilter, groupKeyExpressions, tailAggregate);
+                            havingFilter, groupKeyExpressions, tailAggregate, terminalTailFilter);
         } else {
             stage = single
                     ? StageScheduler.planJoinAggregateWindow(
                             queryId, workers, numPartitions,
                             firstCatalog, firstSchema, firstTable, firstLeftKeys, firstProbe, firstFilter,
                             links, memoryLimit, groupKeys, aggregations, caseProjections,
-                            firstColumns, first, havingFilter, groupKeyExpressions, tailAggregate)
+                            firstColumns, first, havingFilter, groupKeyExpressions, tailAggregate,
+                            terminalTailFilter)
                     : StageScheduler.planJoinAggregateWindowChain(
                             queryId, workers, numPartitions,
                             firstCatalog, firstSchema, firstTable, firstLeftKeys, firstProbe, firstFilter,
                             links, memoryLimit, groupKeys, aggregations, caseProjections,
-                            firstColumns, windowSteps, havingFilter, groupKeyExpressions, tailAggregate);
+                            firstColumns, windowSteps, havingFilter, groupKeyExpressions, tailAggregate,
+                            terminalTailFilter);
         }
         for (FragmentSpec fragment : withTerminal(stage.fragments())) {   // 分布式写 SinkStep + top-N 截断尾
 

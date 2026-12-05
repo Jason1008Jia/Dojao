@@ -123,6 +123,9 @@ public abstract class AbstractDistributedOperator extends AbstractMeasurableOper
     /** 终端<b>二次 shuffle 聚合</b>（可空，外层聚合不可 partial 合并 / 非协分区时由 Planner 设置）：
      *  非 null → 载体终端输出按分组键重哈希到每分区终态聚合，Master 只收最终组行。 */
     protected volatile FragmentSpec.AggregateStep terminalReshuffleAggregate;
+    /** 二次 shuffle 聚合尾之前的<b>窗口输出行级过滤</b>（可空，窗口链 → Filter → 聚合下沉）：
+     *  非 null → 终端窗口片段在窗口计算之后、按分组键重哈希之前执行（与聚合尾配套设置）。 */
+    protected volatile String terminalTailFilter;
     /** 分布式写总行数：各分区 FragmentFinished.rowCount 求和（响应 rows_inserted）。 */
     protected final AtomicLong totalOutputRows = new AtomicLong();
     /** 片段任务跟踪：taskId → 运行态（监控用；生命周期 RUNNING → FINISHED / FAILED）。 */
@@ -718,6 +721,22 @@ public abstract class AbstractDistributedOperator extends AbstractMeasurableOper
     /** 已设置的终端二次 shuffle 聚合（可空；审计 / EXPLAIN 只读）。 */
     public FragmentSpec.AggregateStep terminalReshuffleAggregate() {
         return terminalReshuffleAggregate;
+    }
+
+    /**
+     * 设置二次 shuffle 聚合尾之前的窗口输出行级过滤（窗口链 → Filter → 外层聚合下沉；
+     * null = 不过滤）。由 Planner 与 {@link #setTerminalReshuffleAggregate} 配套调用：
+     * 外层 WHERE 引用基表列、不能推到窗口之前（会改变 row_number 等语义），但可以在窗口
+     * 计算之后、按分组键重哈希之前执行。各载体 {@code dispatchStage} 把它交给
+     * {@code StageScheduler} 追加为终端 {@code MiddleWindowConsumer} 的后置过滤阶段。
+     */
+    public void setTerminalTailFilter(String filter) {
+        this.terminalTailFilter = filter;
+    }
+
+    /** 已设置的二次 shuffle 聚合尾前置过滤（可空；审计 / EXPLAIN 只读）。 */
+    public String terminalTailFilter() {
+        return terminalTailFilter;
     }
 
     /**

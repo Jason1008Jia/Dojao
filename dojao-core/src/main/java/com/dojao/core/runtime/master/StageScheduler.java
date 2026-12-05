@@ -17,6 +17,7 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -85,6 +86,19 @@ public final class StageScheduler {
      */
     public record AggregationTail(FragmentSpec.PartitionStep partitionStep,
                                   List<FragmentSpec> terminals, int finalConsumerCount) {
+    }
+
+    /**
+     * UNION ALL 之上的窗口链舞台：<b>无 Producer 片段</b> —— 发送方恒为 Master（UnionAll 对齐
+     * 单流按首组窗口键哈希直推 Worker）。只含终端 WindowConsumer（+ 可选聚合尾终端）与中间窗口层，
+     * 外加 Master 泵的分区描述。
+     *
+     * @param consumers          按派发顺序排列的接收端片段（聚合尾终端 → 终端窗口 → 中间窗口层逆序）
+     * @param pumpStep           Master 泵的重分区描述（keyColumns = 首组窗口键；exchangeIds 各桶同值）
+     * @param finalConsumerCount 回传 Master 的终端片段数（Master 据此判 EOF）
+     */
+    public record UnionWindowStage(List<FragmentSpec> consumers, FragmentSpec.PartitionStep pumpStep,
+                                   int finalConsumerCount) {
     }
 
     /**
@@ -920,12 +934,13 @@ public final class StageScheduler {
                 rightCatalog, rightSchema, rightTable, rightKeys,
                 joinType, memoryLimit, leftProbe, rightProbe, windowSteps,
                 leftFilter, rightFilter, leftColumns, rightColumns, outputAliases, tailAggregate,
-                FragmentSpec.JoinAlgorithm.HASH);
+                null, FragmentSpec.JoinAlgorithm.HASH);
     }
 
     /**
      * 全参版本：额外携带 Master 规划期的 <b>join 算法结论</b>（HASH / SORT_MERGE）。
      * 与 {@code planChainedJoin} 同口径：链式窗口舞台也必须透传，否则 SORT_MERGE 被默认 HASH 覆盖。
+     * {@code tailFilter} = 窗口输出行级过滤（窗口之后、聚合尾重哈希之前执行；可空）。
      */
     public static JoinChainStage planJoinWindowChain(String queryId, List<WorkerRegistration> workers,
                                                      int numPartitions,
@@ -940,7 +955,36 @@ public final class StageScheduler {
                                                      List<String> leftColumns, List<String> rightColumns,
                                                      List<FragmentSpec.JoinAlias> outputAliases,
                                                      FragmentSpec.AggregateStep tailAggregate,
+                                                     String tailFilter,
                                                      FragmentSpec.JoinAlgorithm joinAlgorithm) {
+        return planJoinWindowChain(queryId, workers, numPartitions,
+                leftCatalog, leftSchema, leftTable, leftKeys,
+                rightCatalog, rightSchema, rightTable, rightKeys,
+                joinType, memoryLimit, leftProbe, rightProbe, windowSteps,
+                leftFilter, rightFilter, leftColumns, rightColumns, outputAliases,
+                tailAggregate, tailFilter, joinAlgorithm, null);
+    }
+
+    /**
+     * 全参版本 + <b>join 输出残余 WHERE</b>（{@code joinFilter}）：在最末层标签 join（含外连接
+     * 消歧副本）之后、按首组窗口键重分区之前执行 —— 过滤后的行才进入窗口计算。可空。
+     */
+    public static JoinChainStage planJoinWindowChain(String queryId, List<WorkerRegistration> workers,
+                                                     int numPartitions,
+                                                     String leftCatalog, String leftSchema, String leftTable,
+                                                     List<String> leftKeys,
+                                                     String rightCatalog, String rightSchema, String rightTable,
+                                                     List<String> rightKeys,
+                                                     JoinType joinType, long memoryLimit,
+                                                     DojaoConnector leftProbe, DojaoConnector rightProbe,
+                                                     List<FragmentSpec.WindowStep> windowSteps,
+                                                     String leftFilter, String rightFilter,
+                                                     List<String> leftColumns, List<String> rightColumns,
+                                                     List<FragmentSpec.JoinAlias> outputAliases,
+                                                     FragmentSpec.AggregateStep tailAggregate,
+                                                     String tailFilter,
+                                                     FragmentSpec.JoinAlgorithm joinAlgorithm,
+                                                     String joinFilter) {
         if (windowSteps == null || windowSteps.isEmpty()) {
             throw new IllegalArgumentException("planJoinWindowChain: windowSteps 不能为空");
         }
@@ -974,6 +1018,13 @@ public final class StageScheduler {
         boolean firstSameKey = first.partitionBy().equals(leftKeys)
                 || first.partitionBy().equals(rightKeys);
         int k = windowSteps.size();
+        // 窗口后置过滤只能挂在终端 MiddleWindowConsumer 上。「单组窗口且与 join 同键」的零交换
+        // 捷径把尾直接挂 ChainedJoinConsumer（无过滤通道）—— 有过滤时改走常规路径，多付一次
+        // 按窗口键的重分区换取过滤通道（正确优先）。
+        if (firstSameKey && k == 1 && tailFilter != null) firstSameKey = false;
+        // join 输出残余 WHERE 须在 join（+别名）之后、窗口之前执行 —— ChainedJoinConsumer 同样
+        // 没有过滤通道，有残留谓词时改走 MiddleJoinConsumer 常规路径（多一次按窗口键的重分区）。
+        if (firstSameKey && joinFilter != null && !joinFilter.isBlank()) firstSameKey = false;
         int windowStart = firstSameKey ? 1 : 0;
 
         // 二次 shuffle 聚合尾：末组窗口改成中间层（窗口输出按分组键重哈希），聚合终端先派发
@@ -995,8 +1046,8 @@ public final class StageScheduler {
                         windowExchange(queryId, k - 1), n, numWorkers, layout.ownedMask(workerId));
                 fragments.add(tail == null
                         ? new FragmentSpec.WindowConsumer(fragmentId(queryId, "JWC", w), workerId, in, last)
-                        : new FragmentSpec.MiddleWindowConsumer(fragmentId(queryId, "JWC", w), workerId,
-                                in, last, tail.partitionStep()));
+                        : appendTailFilter(new FragmentSpec.MiddleWindowConsumer(fragmentId(queryId,
+                                "JWC", w), workerId, in, last, tail.partitionStep()), tailFilter));
             }
             // 中间窗口层（逆序派发）：own 桶 → 本地窗口 → 按下一组键重哈希推下一交换
             for (int i = k - 2; i >= windowStart; i--) {
@@ -1043,11 +1094,16 @@ public final class StageScheduler {
                 fragments.add(cj);
             } else {
                 // join 输出按首窗口键重分区 → 进入窗口链第一层
-                fragments.add(new FragmentSpec.MiddleJoinConsumer(
+                FragmentSpec.MiddleJoinConsumer mjc = new FragmentSpec.MiddleJoinConsumer(
                         fragmentId(queryId, "JMC", w), workerId, leftIn, rightIn, joinStep,
                         new FragmentSpec.PartitionStep(windowExchange(queryId, 0),
                                 first.partitionBy(), n, ownerWorkerIds))
-                        .withNextComputed(first.computed()));
+                        .withNextComputed(first.computed());
+                if (joinFilter != null && !joinFilter.isBlank()) {
+                    // join（含外连接别名）之后、重分区之前逐行过滤（窗口看到的即过滤后的行）
+                    mjc = mjc.withFilterAfterJoin(joinFilter);
+                }
+                fragments.add(mjc);
             }
         }
 
@@ -1384,6 +1440,28 @@ public final class StageScheduler {
                                                List<FragmentSpec.WindowStep> windowChain,
                                                List<FragmentSpec.JoinAlias> outputAliases,
                                                FragmentSpec.AggregateStep partialFollowUp) {
+        return planJoinChain(queryId, workers, numPartitions, firstCatalog, firstSchema, firstTable,
+                firstLeftKeys, firstProbe, firstFilter, links, memoryLimit, followUp, firstColumns,
+                sources, windowChain, outputAliases, partialFollowUp, null);
+    }
+
+    /**
+     * 同上 + <b>join 输出残余 WHERE</b>（{@code joinFilter}）：最末层 join（含外连接消歧副本）
+     * 之后、按首组窗口键重分区之前执行；零交换的 {@code ChainedJoinConsumer} 没有过滤通道，
+     * 有残留谓词时改走 {@code MiddleJoinConsumer} 常规路径。可空。
+     */
+    public static JoinChainStage planJoinChain(String queryId, List<WorkerRegistration> workers, int numPartitions,
+                                               String firstCatalog, String firstSchema, String firstTable,
+                                               List<String> firstLeftKeys, DojaoConnector firstProbe,
+                                               String firstFilter,
+                                               List<JoinLink> links, long memoryLimit,
+                                               FragmentSpec.FollowUp followUp,
+                                               List<String> firstColumns,
+                                               List<DerivedSource> sources,
+                                               List<FragmentSpec.WindowStep> windowChain,
+                                               List<FragmentSpec.JoinAlias> outputAliases,
+                                               FragmentSpec.AggregateStep partialFollowUp,
+                                               String joinFilter) {
         boolean hasWindow = windowChain != null && !windowChain.isEmpty();
         DerivedSource firstSource = sourceAt(sources, 0);
         // 广播 join（仅单 join + 无 followUp + 无窗口链 + 两侧都是物理表）：分区方式与哈希完全不同，
@@ -1478,6 +1556,9 @@ public final class StageScheduler {
             List<String> firstPart = windowChain.get(0).partitionBy();
             windowSameKey = firstPart.equals(lastLink.leftKeys())
                     || firstPart.equals(lastLink.rightKeys());
+            // join 输出残余 WHERE 须在 join(+别名) 之后、窗口之前执行：零交换的
+            // ChainedJoinConsumer 没有过滤通道 → 改走 MiddleJoinConsumer 常规重分区路径。
+            if (windowSameKey && joinFilter != null && !joinFilter.isBlank()) windowSameKey = false;
             int windowStart = windowSameKey ? 1 : 0;
             if (windowStart < windowCount) {
                 for (int w = 0; w < numWorkers; w++) {
@@ -1546,11 +1627,16 @@ public final class StageScheduler {
                     fragments.add(cj);
                 } else {
                     // join 输出按首组窗口键重分区 → 进入窗口链第一层
-                    fragments.add(new FragmentSpec.MiddleJoinConsumer(
+                    FragmentSpec.MiddleJoinConsumer mjc = new FragmentSpec.MiddleJoinConsumer(
                             id, workerId, leftIn, rightIn, joinStep,
                             new FragmentSpec.PartitionStep(windowExchange(queryId, 0),
                                     windowChain.get(0).partitionBy(), n, ownerWorkerIds))
-                            .withNextComputed(windowChain.get(0).computed()));
+                            .withNextComputed(windowChain.get(0).computed());
+                    if (joinFilter != null && !joinFilter.isBlank()) {
+                        // join（含外连接别名）之后、重分区之前逐行过滤
+                        mjc = mjc.withFilterAfterJoin(joinFilter);
+                    }
+                    fragments.add(mjc);
                 }
             } else if (followUp == null) {
                 fragments.add(new FragmentSpec.Consumer(id, workerId, leftIn, rightIn, joinStep));
@@ -2302,7 +2388,7 @@ public final class StageScheduler {
         return planJoinAggregateWindow(queryId, workers, numPartitions, firstCatalog, firstSchema,
                 firstTable, firstLeftKeys, firstProbe, firstFilter, links, memoryLimit, groupKeys,
                 aggregations, caseProjections, firstColumns, windowStep, havingFilter,
-                groupKeyExpressions, null);
+                groupKeyExpressions, null, null);
     }
 
     /** {@link #planJoinAggregateWindow} + <b>二次 shuffle 聚合尾</b>（末组窗口输出按分组键重哈希）。 */
@@ -2318,7 +2404,8 @@ public final class StageScheduler {
                                                          FragmentSpec.WindowStep windowStep,
                                                          String havingFilter,
                                                          List<GroupKeyExpression> groupKeyExpressions,
-                                                         FragmentSpec.AggregateStep tailAggregate) {
+                                                         FragmentSpec.AggregateStep tailAggregate,
+                                                         String tailFilter) {
         // 分区数按舞台归一（其余字段整步透传，filter/computed/outputColumns 不丢）。
         int n = Math.max(1, numPartitions);
         FragmentSpec.WindowStep step = windowStep.numPartitions() == n
@@ -2327,7 +2414,7 @@ public final class StageScheduler {
                 firstCatalog, firstSchema, firstTable, firstLeftKeys, firstProbe, firstFilter,
                 links, memoryLimit, groupKeys, aggregations, caseProjections,
                 List.of(step), List.of(queryId + "-AW"), firstColumns, havingFilter,
-                groupKeyExpressions, null, tailAggregate);
+                groupKeyExpressions, null, tailAggregate, tailFilter);
     }
 
     /**
@@ -2358,7 +2445,7 @@ public final class StageScheduler {
                                                               List<FragmentSpec.WindowStep> windowSteps) {
         return planJoinAggregateWindowChain(queryId, workers, numPartitions, firstCatalog, firstSchema,
                 firstTable, firstLeftKeys, firstProbe, firstFilter, links, memoryLimit, groupKeys,
-                aggregations, caseProjections, firstColumns, windowSteps, null, List.of());
+                aggregations, caseProjections, firstColumns, windowSteps, null, List.of(), null, null);
     }
 
     /** {@link #planJoinAggregateWindowChain} + HAVING 下沉 + GROUP BY 表达式派生键。 */
@@ -2380,7 +2467,7 @@ public final class StageScheduler {
         return planJoinAggregateWindowChain(queryId, workers, numPartitions, firstCatalog, firstSchema,
                 firstTable, firstLeftKeys, firstProbe, firstFilter, links, memoryLimit, groupKeys,
                 aggregations, caseProjections, firstColumns, windowSteps, havingFilter,
-                groupKeyExpressions, null);
+                groupKeyExpressions, null, null);
     }
 
     /** {@link #planJoinAggregateWindowChain} + <b>二次 shuffle 聚合尾</b>（末组窗口输出按分组键重哈希）。 */
@@ -2399,7 +2486,8 @@ public final class StageScheduler {
                                                               List<FragmentSpec.WindowStep> windowSteps,
                                                               String havingFilter,
                                                               List<GroupKeyExpression> groupKeyExpressions,
-                                                              FragmentSpec.AggregateStep tailAggregate) {
+                                                              FragmentSpec.AggregateStep tailAggregate,
+                                                              String tailFilter) {
         if (windowSteps == null || windowSteps.isEmpty()) {
             throw new IllegalArgumentException("planJoinAggregateWindowChain: windowSteps 不能为空");
         }
@@ -2409,7 +2497,7 @@ public final class StageScheduler {
                 firstCatalog, firstSchema, firstTable, firstLeftKeys, firstProbe, firstFilter,
                 links, memoryLimit, groupKeys, aggregations, caseProjections,
                 windowSteps, exchanges, firstColumns, havingFilter, groupKeyExpressions, null,
-                tailAggregate);
+                tailAggregate, tailFilter);
     }
 
     private static JoinChainStage planJoinAggregateWindowCore(String queryId,
@@ -2429,7 +2517,8 @@ public final class StageScheduler {
                                                               String havingFilter,
                                                               List<GroupKeyExpression> groupKeyExpressions,
                                                               List<DerivedSource> sources,
-                                                              FragmentSpec.AggregateStep tailAggregate) {
+                                                              FragmentSpec.AggregateStep tailAggregate,
+                                                              String tailFilter) {
         PartitionLayout layout = PartitionLayout.roundRobin(workers, numPartitions);
         int n = layout.numPartitions();
         int numWorkers = workers.size();
@@ -2478,8 +2567,9 @@ public final class StageScheduler {
             fragments.add(tail == null
                     ? new FragmentSpec.WindowConsumer(fragmentId(queryId, "AWC", w), workerId,
                             in, windowSteps.get(stepsCount - 1))
-                    : new FragmentSpec.MiddleWindowConsumer(fragmentId(queryId, "AWC", w), workerId,
-                            in, windowSteps.get(stepsCount - 1), tail.partitionStep()));
+                    : appendTailFilter(new FragmentSpec.MiddleWindowConsumer(
+                            fragmentId(queryId, "AWC", w), workerId,
+                            in, windowSteps.get(stepsCount - 1), tail.partitionStep()), tailFilter));
         }
 
         // 2. 中间窗口层（逆序）：own 桶 → 本地窗口 → 按下一组键重哈希。
@@ -2731,7 +2821,8 @@ public final class StageScheduler {
                                                      String havingFilter,
                                                      List<GroupKeyExpression> groupKeyExpressions) {
         return planAggregateWindow(queryId, workers, numPartitions, baseRequest, keyColumns, aggregations,
-                caseProjections, memoryLimit, probe, windowStep, havingFilter, groupKeyExpressions, null);
+                caseProjections, memoryLimit, probe, windowStep, havingFilter, groupKeyExpressions,
+                null, null);
     }
 
     /** {@link #planAggregateWindow} + <b>二次 shuffle 聚合尾</b>（窗口输出之上的终态聚合留在 Worker）。 */
@@ -2743,14 +2834,16 @@ public final class StageScheduler {
                                                      FragmentSpec.WindowStep windowStep,
                                                      String havingFilter,
                                                      List<GroupKeyExpression> groupKeyExpressions,
-                                                     FragmentSpec.AggregateStep tailAggregate) {
+                                                     FragmentSpec.AggregateStep tailAggregate,
+                                                     String tailFilter) {
         // 分区数按舞台归一（其余字段整步透传，filter/computed/outputColumns 不丢）。
         int n = Math.max(1, numPartitions);
         FragmentSpec.WindowStep step = windowStep.numPartitions() == n
                 ? windowStep : windowStep.withNumPartitions(n);
         return planAggregateWindowCore(queryId, workers, numPartitions, baseRequest,
                 keyColumns, aggregations, caseProjections, memoryLimit, probe,
-                List.of(step), List.of(queryId + "-AW"), havingFilter, groupKeyExpressions, tailAggregate);
+                List.of(step), List.of(queryId + "-AW"), havingFilter, groupKeyExpressions,
+                tailAggregate, tailFilter);
     }
 
     /**
@@ -2772,7 +2865,7 @@ public final class StageScheduler {
                                                           DojaoConnector probe,
                                                           List<FragmentSpec.WindowStep> windowSteps) {
         return planAggregateWindowChain(queryId, workers, numPartitions, baseRequest, keyColumns,
-                aggregations, caseProjections, memoryLimit, probe, windowSteps, null, List.of());
+                aggregations, caseProjections, memoryLimit, probe, windowSteps, null, List.of(), null, null);
     }
 
     /** {@link #planAggregateWindowChain} + HAVING 下沉 + GROUP BY 表达式派生键。 */
@@ -2786,7 +2879,7 @@ public final class StageScheduler {
                                                           List<GroupKeyExpression> groupKeyExpressions) {
         return planAggregateWindowChain(queryId, workers, numPartitions, baseRequest, keyColumns,
                 aggregations, caseProjections, memoryLimit, probe, windowSteps, havingFilter,
-                groupKeyExpressions, null);
+                groupKeyExpressions, null, null);
     }
 
     /** {@link #planAggregateWindowChain} + <b>二次 shuffle 聚合尾</b>（末组窗口输出按分组键重哈希）。 */
@@ -2798,7 +2891,8 @@ public final class StageScheduler {
                                                           List<FragmentSpec.WindowStep> windowSteps,
                                                           String havingFilter,
                                                           List<GroupKeyExpression> groupKeyExpressions,
-                                                          FragmentSpec.AggregateStep tailAggregate) {
+                                                          FragmentSpec.AggregateStep tailAggregate,
+                                                          String tailFilter) {
         if (windowSteps == null || windowSteps.isEmpty()) {
             throw new IllegalArgumentException("planAggregateWindowChain: windowSteps 不能为空");
         }
@@ -2806,7 +2900,7 @@ public final class StageScheduler {
         for (int i = 0; i < windowSteps.size(); i++) exchanges.add(queryId + "-AW" + i);
         return planAggregateWindowCore(queryId, workers, numPartitions, baseRequest,
                 keyColumns, aggregations, caseProjections, memoryLimit, probe, windowSteps, exchanges,
-                havingFilter, groupKeyExpressions, tailAggregate);
+                havingFilter, groupKeyExpressions, tailAggregate, tailFilter);
     }
 
     private static JoinChainStage planAggregateWindowCore(String queryId, List<WorkerRegistration> workers,
@@ -2818,7 +2912,8 @@ public final class StageScheduler {
                                                           List<String> windowExchangeIds,
                                                           String havingFilter,
                                                           List<GroupKeyExpression> groupKeyExpressions,
-                                                          FragmentSpec.AggregateStep tailAggregate) {
+                                                          FragmentSpec.AggregateStep tailAggregate,
+                                                          String tailFilter) {
         PartitionLayout layout = PartitionLayout.roundRobin(workers, numPartitions);
         int n = layout.numPartitions();
         int numWorkers = workers.size();
@@ -2857,8 +2952,9 @@ public final class StageScheduler {
             fragments.add(tail == null
                     ? new FragmentSpec.WindowConsumer(fragmentId(queryId, "AWC", w), workerId,
                             in, windowSteps.get(k - 1))
-                    : new FragmentSpec.MiddleWindowConsumer(fragmentId(queryId, "AWC", w), workerId,
-                            in, windowSteps.get(k - 1), tail.partitionStep()));
+                    : appendTailFilter(new FragmentSpec.MiddleWindowConsumer(
+                            fragmentId(queryId, "AWC", w), workerId,
+                            in, windowSteps.get(k - 1), tail.partitionStep()), tailFilter));
         }
 
         // 2. 中间窗口层（逆序）：own 桶 → 本地窗口 → 按下一组键重哈希。
@@ -3023,7 +3119,8 @@ public final class StageScheduler {
                                                    int numPartitions, ReadRequest baseRequest,
                                                    List<FragmentSpec.WindowStep> windowSteps,
                                                    DojaoConnector probe) {
-        return planWindowChain(queryId, workers, numPartitions, baseRequest, windowSteps, probe, null, null);
+        return planWindowChain(queryId, workers, numPartitions, baseRequest, windowSteps, probe,
+                null, null, null);
     }
 
     /**
@@ -3046,13 +3143,15 @@ public final class StageScheduler {
      * @param tailAggregate 二次聚合（{@code keyColumns} = GROUP BY 键；空键 = 全局聚合压缩到单分区）；
      *                      null = 旧行为（末组窗口直接回传 Master）
      * @param tailComputed  分组键表达式合成列（末组窗口输出上、重哈希前物化；可空）
+     * @param tailFilter    窗口输出行级过滤（窗口计算之后、重哈希之前执行；可空）
      */
     public static DistributedStage planWindowChain(String queryId, List<WorkerRegistration> workers,
                                                    int numPartitions, ReadRequest baseRequest,
                                                    List<FragmentSpec.WindowStep> windowSteps,
                                                    DojaoConnector probe,
                                                    FragmentSpec.AggregateStep tailAggregate,
-                                                   List<GroupKeyExpression> tailComputed) {
+                                                   List<GroupKeyExpression> tailComputed,
+                                                   String tailFilter) {
         if (windowSteps == null || windowSteps.isEmpty()) {
             throw new IllegalArgumentException("planWindowChain: windowSteps 不能为空");
         }
@@ -3087,9 +3186,10 @@ public final class StageScheduler {
                 consumers.add(new FragmentSpec.WindowConsumer(fragmentId(queryId, "CW", w), workerId,
                         in, ws.get(k - 1)));
             } else {
-                consumers.add(new FragmentSpec.MiddleWindowConsumer(fragmentId(queryId, "CW", w), workerId,
+                consumers.add(appendTailFilter(new FragmentSpec.MiddleWindowConsumer(
+                        fragmentId(queryId, "CW", w), workerId,
                         in, ws.get(k - 1), tail.partitionStep())
-                        .withNextComputed(tailComputed == null ? List.of() : tailComputed));
+                        .withNextComputed(tailComputed == null ? List.of() : tailComputed), tailFilter));
             }
         }
         // 中间窗口层（逆序）：own 桶 → 本地窗口 → 按下一组键重哈希
@@ -3121,6 +3221,109 @@ public final class StageScheduler {
         // 只有终端片段（CW* WindowConsumer 或聚合尾 WAG*）上报 FragmentFinished；中间层不回传。
         return new DistributedStage(layout.ownerWorkerIds(), consumers, producers,
                 tail == null ? numWorkers : tail.finalConsumerCount());
+    }
+
+    /**
+     * 规划一个 <b>UNION ALL 之上的多窗口分组链</b>的分布式执行舞台（<b>无 Producer 片段</b>）：
+     *
+     * <pre>
+     *  Master UnionAll（列名对齐）─► 按窗口#0 键哈希分区 ─(Master 直推)─► 窗口#0
+     *      ─► Partition(窗口#1 键) ─► 窗口#1 ─► ... ─► 末窗口回传 Master/sink
+     * </pre>
+     *
+     * <p>与 {@link #planWindowChain} 的接收端结构完全同构（终端 WindowConsumer / 中间窗口层逆序 /
+     * 可选二次 shuffle 聚合尾），区别只在发送端：不是扫描切片 Producer，而是 Master 泵按首组键
+     * 哈希直推 —— 首组交换的发送方数 = 1（Master 泵是唯一发送方）。</p>
+     *
+     * <p><b>派发顺序（反死锁）</b>：① 聚合尾终端 → ② 终端 WindowConsumer → ③ 中间窗口层逆序 →
+     * ④（调用方）开 Master 泵推送。泵须在接收端全部派发后启动（接收端先注册读端）。</p>
+     *
+     * @param tailAggregate 二次聚合（{@code keyColumns} = GROUP BY 键；空键 = 全局聚合压缩到单分区）；
+     *                      null = 末组窗口直接回传
+     * @param tailFilter    窗口输出行级过滤（窗口计算之后、重哈希之前执行；可空）
+     */
+    public static UnionWindowStage planUnionWindowChain(String queryId, List<WorkerRegistration> workers,
+                                                        int numPartitions,
+                                                        List<FragmentSpec.WindowStep> windowSteps,
+                                                        FragmentSpec.AggregateStep tailAggregate,
+                                                        String tailFilter) {
+        if (windowSteps == null || windowSteps.isEmpty()) {
+            throw new IllegalArgumentException("planUnionWindowChain: windowSteps 不能为空");
+        }
+        PartitionLayout layout = PartitionLayout.roundRobin(workers, numPartitions);
+        int n = layout.numPartitions();
+        int numWorkers = workers.size();
+        List<FragmentSpec.WindowStep> ws = new ArrayList<>(windowSteps.size());
+        for (FragmentSpec.WindowStep s : windowSteps) {
+            ws.add(s.numPartitions() == n ? s : s.withNumPartitions(n));
+        }
+        int k = ws.size();
+
+        List<FragmentSpec> consumers = new ArrayList<>();
+        // 二次 shuffle 聚合尾：末组窗口改成中间层（窗口输出按分组键重哈希），聚合终端先派发
+        //（每个分组整组落唯一分区 → 该分区 AggregateConsumer 的完整聚合即最终结果）。
+        AggregationTail tail = tailAggregate == null ? null
+                : planAggregationTail(queryId, workers, n, tailAggregate.keyColumns(), tailAggregate,
+                        "UWG", "UWC", numWorkers);
+        if (tail != null) {
+            consumers.addAll(tail.terminals());
+        }
+        // 末窗口：终端，每 Worker 一个（带聚合尾时改为中间层 + 重分区）。
+        // 首组交换的发送方 = 唯一 Master 泵；后续各组 = 前一中间层的每 Worker 发送方。
+        for (int w = 0; w < numWorkers; w++) {
+            String workerId = workers.get(w).info().workerId();
+            FragmentSpec.ExchangeInStep in = new FragmentSpec.ExchangeInStep(
+                    windowExchange(queryId, k - 1), n,
+                    k == 1 ? 1 : numWorkers, layout.ownedMask(workerId));
+            if (tail == null) {
+                consumers.add(new FragmentSpec.WindowConsumer(fragmentId(queryId, "UCW", w), workerId,
+                        in, ws.get(k - 1)));
+            } else {
+                consumers.add(appendTailFilter(new FragmentSpec.MiddleWindowConsumer(
+                        fragmentId(queryId, "UCW", w), workerId,
+                        in, ws.get(k - 1), tail.partitionStep()), tailFilter));
+            }
+        }
+        // 中间窗口层（逆序）：own 桶 → 本地窗口 → 按下一组键重哈希
+        for (int i = k - 2; i >= 0; i--) {
+            FragmentSpec.PartitionStep next = new FragmentSpec.PartitionStep(
+                    windowExchange(queryId, i + 1), ws.get(i + 1).partitionBy(),
+                    n, layout.ownerWorkerIdsList());
+            for (int w = 0; w < numWorkers; w++) {
+                String workerId = workers.get(w).info().workerId();
+                consumers.add(new FragmentSpec.MiddleWindowConsumer(
+                        fragmentId(queryId, "UMW", i, w), workerId,
+                        new FragmentSpec.ExchangeInStep(windowExchange(queryId, i), n,
+                                i == 0 ? 1 : numWorkers, layout.ownedMask(workerId)),
+                        ws.get(i), next)
+                        .withNextComputed(ws.get(i + 1).computed()));
+            }
+        }
+
+        // Master 泵：按首组窗口键（或合成列）哈希 → 各桶路由到归属 Worker 的窗口交换。
+        // 各桶共用同一交换标识（每 Worker 一个窗口消费者，按 owned 掩码收自己的桶）。
+        FragmentSpec.PartitionStep pumpStep = new FragmentSpec.PartitionStep(
+                windowExchange(queryId, 0), ws.get(0).partitionBy(), n,
+                layout.ownerWorkerIdsList(),
+                Collections.nCopies(n, windowExchange(queryId, 0)));
+        // 只有终端片段（UCW* WindowConsumer 或聚合尾 UWC*）上报 FragmentFinished；中间层不回传。
+        return new UnionWindowStage(List.copyOf(consumers), pumpStep,
+                tail == null ? numWorkers : tail.finalConsumerCount());
+    }
+
+    /**
+     * 把窗口后置过滤追加为终端 {@code MiddleWindowConsumer} 的后置投影阶段（窗口计算之后、
+     * 按分组键重哈希之前执行；{@code null} / 空串原样返回）。
+     *
+     * <p>窗口链 → Filter → 聚合下沉用：外层 WHERE 引用基表列时不能推到窗口之前（会改变
+     * {@code row_number} 等函数的语义），只能挂在终端窗口片段上。过滤先于重哈希还能减少交换量。</p>
+     */
+    private static FragmentSpec.MiddleWindowConsumer appendTailFilter(
+            FragmentSpec.MiddleWindowConsumer c, String filter) {
+        if (filter == null || filter.isBlank()) return c;
+        List<FragmentSpec.ProjectionStage> stages = new ArrayList<>(c.postStages());
+        stages.add(new FragmentSpec.ProjectionStage(List.of(), filter, List.of()));
+        return c.withPostStages(stages, c.outputColumns());
     }
 
     /**

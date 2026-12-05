@@ -1751,8 +1751,17 @@ public final class Planner {
         // 分布式写门控（同 INSERT / INSERT OVERWRITE）：内层查询顶层就是分布式算子
         // （join / 聚合 / 窗口等 FragmentSpec 派发形态）→ 数据不回 Master，Master 只建表 + 收集行数
         if (innerRoot.operator() instanceof AbstractDistributedOperator dist) {
-            return buildDistributedCreateTableAsSelect(ctas, innerRoot, connector,
-                    catalog, schema, table, dist);
+            try {
+                return buildDistributedCreateTableAsSelect(ctas, innerRoot, connector,
+                        catalog, schema, table, dist);
+            } catch (UnsupportedOperationException e) {
+                // 输出列类型无法静态推导（UNION ALL / UNION DISTINCT 之上的聚合 / 窗口：类型只在
+                // 运行期数据页上）→ 回退后续 scan-sink / UNION 腿写 / Master TableSink 路径
+                //（CTAS 绝不猜类型）。其余规划拒绝（列别名数量不符等）照常抛出。
+                String msg = e.getMessage();
+                if (msg == null || !msg.startsWith("CTAS/INSERT OVERWRITE ")) throw e;
+                System.err.printf("[Planner] CTAS 分布式写回退：%s —— 改走 Master / scan-sink 写路径%n", msg);
+            }
         }
         // 分布式算子 + 顶层 Project/ScalarProject/Filter：投影随 SinkStep 下推 Worker
         DistributedSinkShape projected = detectDistributedSink(innerRoot);
@@ -2781,6 +2790,11 @@ public final class Planner {
                         upstream, keys, List.of(), List.of(), List.of(), healthy, null);
                 if (distributed != null) {
                     return distributed;
+                }
+                // UNION ALL 之上的去重（SELECT DISTINCT … FROM (UNION ALL)）
+                PhysicalNode overUnion = tryBuildAggregationOverUnion(upstream, keys, List.of(), healthy, null);
+                if (overUnion != null) {
+                    return overUnion;
                 }
                 PhysicalNode shuffled = tryBuildShuffledJoinAggregation(
                         upstream, keys, List.of(), List.of(), List.of(), healthy, null);
@@ -8437,6 +8451,11 @@ public final class Planner {
                     if (distributed != null) {
                         return distributed;
                     }
+                    // UNION ALL 之上的去重（SELECT DISTINCT … FROM (UNION ALL)）
+                    PhysicalNode overUnion = tryBuildAggregationOverUnion(upstream, keys, List.of(), healthy, expand);
+                    if (overUnion != null) {
+                        return overUnion;
+                    }
                     PhysicalNode shuffled = tryBuildShuffledJoinAggregation(
                             upstream, keys, List.of(), caseProjections, groupKeyExpressions, healthy, expand);
                     if (shuffled != null) {
@@ -8475,6 +8494,12 @@ public final class Planner {
                 PhysicalNode distributed = tryBuildDistributedAggregation(upstream, keys, aggs, caseProjections, groupKeyExpressions, healthy, expand);
                 if (distributed != null) {
                     return distributed;
+                }
+                // UNION ALL 之上的 GROUP BY：Master 对齐流按分组键哈希分区，每分区终态聚合
+                // （每分组整组落唯一桶 ⇒ collect/avg/count(distinct) 同样正确）。
+                PhysicalNode overUnion = tryBuildAggregationOverUnion(upstream, keys, aggs, healthy, expand);
+                if (overUnion != null) {
+                    return overUnion;
                 }
                 // 链式零交换要求「分组键 == join 键」，展开后键里多了 __grouping_id ⇒ 不成立；
                 // GROUP BY 表达式派生键也不适用（派生列须在最末层 join 输出上物化，链式算子无该通道）。
@@ -9066,6 +9091,12 @@ public final class Planner {
             cur = child;
         }
         if (!(cur.operator() instanceof AbstractDistributedOperator dist)) return null;
+        // ★载体已挂终态聚合段时输出列是「分组键 + 聚合列」，再挂外层聚合会覆盖内层聚合段
+        //   （setTerminal* 覆写语义）→ 回退 Master 做外层归约，内层 join + 聚合仍分布式。
+        if (dist.terminalPartialAggregate() != null || dist.terminalReshuffleAggregate() != null) {
+            reportFallback("聚合→join：上游 join 载体已挂终态聚合段，外层聚合不下沉");
+            return null;
+        }
 
         // 协分区判定：分组键必须覆盖终端分区键（同一分组整组同分区 ⇒ 每分区终态聚合可并集）。
         List<String> partKeys = dist.terminalPartitionKeys();
@@ -9122,6 +9153,11 @@ public final class Planner {
      * 认不出「窗口链 + 列裁剪投影」形状整段回退。聚合结果按名引用窗口输出列，跳过纯列选择投影
      * 不改变语义（与 {@link #extractDistributedAggregationNode} 同口径）。</p>
      *
+     * <p>「窗口链 → Filter → 聚合」形态：外层 WHERE 引用基表列时不能推到窗口之前（否则
+     * {@code row_number} 等函数看到的是过滤前的行），本方法把它随二次 shuffle 聚合尾下沉到
+     * 终端片段 —— 窗口 → 过滤 → 按分组键重哈希 → 终态聚合，全程留在 Worker。存在该过滤时
+     * 不再走 partial 尾（{@code WindowConsumer} 上没有过滤通道）。</p>
+     *
      * <p><b>可合并聚合</b>（count / sum / min / max）走「每分区终态 / partial + Master 合并」；
      * <b>不可合并聚合</b>（avg / count(distinct) / collect_list / collect_map /
      * collect_ordered_list / 自定义 UDAF）与<b>非协分区分组键</b>改走<b>二次 shuffle 聚合尾</b>：
@@ -9133,29 +9169,61 @@ public final class Planner {
                                                             List<AggregationSpec> aggs,
                                                             List<CaseProjection> caseProjections) {
         if (aggs.isEmpty()) return null;
-        // 穿透纯列选择投影（不改名、不新增列）直达窗口链载体；表达式 / CASE / 改名投影保持回退。
+        // 形态：Filter（可空，可多层）↔ 纯列选择投影（可多层）→ 窗口链载体。Filter 与 Project
+        // 交错出现（applyFilterIfSimple 逐个 AND 合取项各包一层 Filter），故交替穿透；表达式 /
+        // CASE / 改名投影保持回退。窗口输出之上引用<b>基表列</b>的 WHERE 不能推到窗口之前
+        // （否则 row_number 等看到的是过滤前的行），但可以随二次 shuffle 聚合尾在终端片段、
+        // 按分组键重哈希<b>之前</b>执行 —— 与 join 载体 tryBuildAggregationOverJoin 同思路。
+        String tailFilter = null;
+        List<String> filterLeaves = new ArrayList<>();
         PhysicalNode cur = upstream;
-        while (cur.operator() instanceof ProjectOperator proj && !proj.isAliased()
-                && cur.children().size() == 1) {
-            PhysicalNode child = cur.children().get(0);
-            if (!child.outputColumns().containsAll(cur.outputColumns())) return null;
-            cur = child;
+        while (true) {
+            if (cur.operator() instanceof FilterOperator f && f.filterExpression() != null
+                    && cur.children().size() == 1) {
+                filterLeaves.add(SqlTextUtil.stripQualifiers(f.filterExpression()));
+                cur = cur.children().get(0);
+                continue;
+            }
+            if (cur.operator() instanceof ProjectOperator proj && !proj.isAliased()
+                    && cur.children().size() == 1) {
+                PhysicalNode child = cur.children().get(0);
+                if (!child.outputColumns().containsAll(cur.outputColumns())) return null;
+                cur = child;
+                continue;
+            }
+            break;
         }
         if (!(cur.operator() instanceof AbstractDistributedOperator dist)
                 || !(cur.operator() instanceof WindowChainCarrier carrier)) {
+            return null;
+        }
+        // ★载体已挂终态聚合段（窗口→聚合）时输出列是「分组键 + 聚合列」，再挂外层聚合会把内层
+        //   聚合段整个覆盖掉（setTerminal* 是覆写语义）→ 内层聚合静默消失。此时回退 Master：
+        //   内层窗口 + 聚合仍在 Worker，Master 只对内层聚合结果做外层归约。
+        if (dist.terminalPartialAggregate() != null || dist.terminalReshuffleAggregate() != null) {
+            reportFallback("聚合→窗口：上游窗口链已挂终态聚合段，外层聚合不下沉");
             return null;
         }
         List<FragmentSpec.WindowStep> steps = carrier.windowSteps();
         if (steps == null || steps.isEmpty()) return null;
         FragmentSpec.WindowStep last = steps.get(steps.size() - 1);
         if (!cur.outputColumns().containsAll(keys)) return null;
+        if (!filterLeaves.isEmpty()) {
+            String filter = String.join(" AND ", filterLeaves);
+            // 空引用 = 无法解析（残留子查询）或纯字面量谓词 —— 无法确认可编译，保守回退。
+            List<String> refs = FilterOperator.referencedColumnsOf(filter);
+            if (refs.isEmpty() || !cur.outputColumns().containsAll(refs)) return null;
+            tailFilter = filter;
+        }
 
         // 分组聚合的协分区判定：分组键必须覆盖末组窗口分区键（否则同一分组散落多分区，
         // 每分区各出一行会重复）。分区键可能是合成列（__win_key_N），此时键集不含它 ⇒ 不协分区。
         boolean coPartitioned = keys.isEmpty() || keys.containsAll(last.partitionBy());
         // 分组键是 CASE 派生列时，派生列要在分区前物化 —— 协分区路径与窗口链的 Worker 侧重分区
         // 冲突；二次 shuffle 路径由 AggregateConsumer 头先算 CaseProject 再聚合，天然可行。
-        boolean partialEligible = mergeableAggregates(aggs)
+        // 有窗口后置过滤时也不能走 partial 尾（WindowConsumer 上没有过滤通道），强制二次 shuffle
+        // 尾：过滤在重哈希之前执行，聚合看到的就是外层 WHERE 之后的行，语义与单机一致。
+        boolean partialEligible = tailFilter == null && mergeableAggregates(aggs)
                 && (keys.isEmpty() || (caseProjections.isEmpty() && coPartitioned));
 
         if (partialEligible) {
@@ -9178,13 +9246,17 @@ public final class Planner {
             return new PhysicalNode("AggregationMerge", merge, outCols, partialNode);
         }
 
-        // 二次 shuffle 聚合尾：不可合并 / 非协分区 —— 窗口输出按分组键重哈希，每分区完整聚合。
-        // 载体须显式支持（未知载体保守回退 Master 单机聚合）。
+        // 二次 shuffle 聚合尾：不可合并 / 非协分区 / 窗口后置过滤 —— 窗口输出按分组键重哈希，
+        // 每分区完整聚合。载体须显式支持（未知载体保守回退 Master 单机聚合）。
         if (!dist.supportsReshuffleAggregate()) return null;
         FragmentSpec.AggregateStep step = new FragmentSpec.AggregateStep(
                 keys, aggs.stream().map(FragmentSpec.AggregationDto::of).toList(),
                 caseProjections, context.memoryLimit(), dist.partitionCount());
         dist.setTerminalReshuffleAggregate(step);
+        if (tailFilter != null) {
+            // 窗口输出 → 过滤 → 按分组键重哈希 → 聚合（终端 MiddleWindowConsumer 后置阶段）。
+            dist.setTerminalTailFilter(tailFilter);
+        }
 
         List<String> outCols = new ArrayList<>(keys);
         for (AggregationSpec a : aggs) outCols.add(a.outputColumn());
@@ -9330,6 +9402,67 @@ public final class Planner {
         List<String> outCols = new ArrayList<>(keys);
         outCols.addAll(aggs.stream().map(AggregationSpec::outputColumn).toList());
         String name = "DistributedAggregation[" + keys
+                + ", workers=" + workers.size() + ", partitions=" + partitions + "]";
+        return new PhysicalNode(name, op, outCols, List.of());
+    }
+
+    /**
+     * 上游是否以 UNION ALL 的 Master 对齐流为基座（穿过纯投影 / 过滤 / 表达式投影 / CASE 投影）。
+     *
+     * <p>这些包装都只是在 Master 对齐单流上逐行变换，不影响「整组行可按任意键重新哈希分区」的
+     * 前提 —— Master 泵把整棵子树（含包装）跑出来的页按分组 / 窗口键直推 Worker 即可。</p>
+     */
+    private static boolean isUnionSource(PhysicalNode node) {
+        PhysicalNode cur = node;
+        while (true) {
+            Operator op = cur.operator();
+            if (op instanceof UnionAllOperator) return true;
+            if ((op instanceof ProjectOperator || op instanceof FilterOperator
+                    || op instanceof ExpressionProjectOperator || op instanceof CaseProjectOperator
+                    || op instanceof ScalarProjectOperator)
+                    && cur.children().size() == 1) {
+                cur = cur.children().get(0);
+                continue;
+            }
+            return false;
+        }
+    }
+
+    /**
+     * 尝试构建分布式 <b>UNION ALL → 聚合</b>：UNION 两腿在 Master 侧流式对齐拼接后，按分组键
+     * 哈希分区直推每分区一个终态 AggregateConsumer（{@link DistributedUnionAggregationOperator}）。
+     *
+     * <p><b>为什么不需要可合并聚合限定</b>：每个分组整组按哈希落唯一桶 ⇒ 该桶的本地聚合即最终
+     * 结果（co-partitioning），{@code collect_*} / {@code avg} / {@code count(distinct)} 与
+     * count/sum/min/max 同样正确；Master 只做无状态路由（有界在途批缓冲）。</p>
+     *
+     * <p>上游的 GROUP BY 表达式派生列 / CASE 派生列已由 {@code ExpressionProject} /
+     * {@code CaseProject} 包装在 Master 侧物化（泵跑的就是这棵完整子树），故聚合规格不再携带
+     * case 投影，避免 Worker 侧重复计算。ROLLUP/CUBE（expand）无对应通道 → 回退。</p>
+     */
+    private PhysicalNode tryBuildAggregationOverUnion(PhysicalNode upstream, List<String> keys,
+                                                      List<AggregationSpec> aggs,
+                                                      List<WorkerRegistration> workers,
+                                                      FragmentSpec.ExpandStep expand) {
+        if (expand != null) return null;
+        if (aggs.isEmpty() && keys.isEmpty()) return null;
+        if (context.workerGateway() == null || !context.workerGateway().supportsExchangePush()) {
+            return null;
+        }
+        if (!isUnionSource(upstream)) {
+            return null;
+        }
+        int partitions = aggBuckets(keys, Math.max(1, context.parallelism()));
+        String queryId = "query-" + Long.toHexString(System.nanoTime());
+        FragmentSpec.AggregateStep step = new FragmentSpec.AggregateStep(
+                keys, aggs.stream().map(FragmentSpec.AggregationDto::of).toList(),
+                List.of(), context.memoryLimit(), partitions);
+        DistributedUnionAggregationOperator op = new DistributedUnionAggregationOperator(
+                queryId, upstream.operator(), step, partitions, context.workerGateway(), workers);
+
+        List<String> outCols = new ArrayList<>(keys);
+        outCols.addAll(aggs.stream().map(AggregationSpec::outputColumn).toList());
+        String name = "DistributedUnionAggregation[" + keys
                 + ", workers=" + workers.size() + ", partitions=" + partitions + "]";
         return new PhysicalNode(name, op, outCols, List.of());
     }
@@ -10630,11 +10763,11 @@ public final class Planner {
 
     /**
      * 同 {@link #probeWindowChainJoinBase(PhysicalNode)}，但当 {@code filterSink} 非 null 时<b>允许
-     * 穿过 FilterOperator</b> 并把每个过滤叶子收集进去（join→Filter→聚合 下沉）。
+     * 穿过 FilterOperator</b> 并把每个过滤叶子收集进去（join→Filter→聚合 / join→Filter→窗口 下沉）。
      *
      * <p>{@code applyFilterIfSimple} 对每个顶层 AND 合取项各包一层 Filter，故必须逐层下探、
      * 不能只解一层。收集到的谓词由调用方校验「引用列 ⊆ join 输出列」后在 Worker 最末层 join
-     * 之后执行 —— 窗口链路径传 null 保持「遇 Filter 即回退」的既有口径。</p>
+     * （含外连接消歧）之后执行。</p>
      */
     private WindowChainJoinBase probeWindowChainJoinBase(PhysicalNode node, List<String> filterSink) {
         Operator op = node.operator();
@@ -10684,13 +10817,35 @@ public final class Planner {
     private PhysicalNode tryBuildChainedWindowChain(PhysicalNode upstream,
                                                     List<List<WindowUnit>> groups,
                                                     List<WorkerRegistration> workers) {
-        WindowChainJoinBase base = probeWindowChainJoinBase(upstream);
+        // join 之上的残余 WHERE（跨表谓词 / 反连接保留侧谓词）不再一票否决：收集过滤叶子，
+        // 校验引用列都落在 join 输出（含外连接消歧副本）后随舞台下发到 Worker —— 在本地 join
+        // （+别名）之后、按窗口键重分区之前执行，窗口看到的就是过滤后的行。
+        List<String> joinFilters = new ArrayList<>();
+        WindowChainJoinBase base = probeWindowChainJoinBase(upstream, joinFilters);
         if (base == null) {
             return null;
+        }
+        String joinFilter = null;
+        if (!joinFilters.isEmpty()) {
+            Set<String> joinCols = new HashSet<>();
+            for (String c : base.columns()) joinCols.add(c.toLowerCase(Locale.ROOT));
+            for (FragmentSpec.JoinAlias a : base.outputAliases()) {
+                joinCols.add(a.aliasName().toLowerCase(Locale.ROOT));
+            }
+            for (String filter : joinFilters) {
+                List<String> refs = FilterOperator.referencedColumnsOf(filter);
+                if (refs.isEmpty()) return null;   // 引用列无法解析 → 回退 Master
+                for (String ref : refs) {
+                    if (!joinCols.contains(ref.toLowerCase(Locale.ROOT))) return null;
+                }
+            }
+            joinFilter = String.join(" AND ", joinFilters);
         }
         List<FragmentSpec.JoinAlias> aliases = base.outputAliases();
         DistributedJoinOperator djo = base.join();
         if (djo == null) {
+            // 派生 join 舞台尚无 join 后过滤通道：带残余谓词时保持回退（纯派生窗口链行为不变）。
+            if (joinFilter != null) return null;
             // 派生表 join（DistributedDerivedJoinOperator）：派生流水线 + peer 扫描全部下沉，
             // 窗口链挂在最末 join 后（withWindowChain 保留派生/peer 编排）。
             DistributedDerivedJoinOperator ddj = base.derivedJoin();
@@ -10727,7 +10882,7 @@ public final class Planner {
         Operator op;
         if (djo.links().size() > 1 || hasDerivedSource(djo)) {
             // 多 join / 派生源：沿用原算子（links + sources 原样），挂窗口链
-            op = djo.withWindowChain(steps, aliases);
+            op = djo.withWindowChain(steps, aliases, joinFilter);
         } else {
             op = new DistributedChainedOperator(
                     queryId,
@@ -10737,7 +10892,7 @@ public final class Planner {
                     djo.gateway(), djo.leftProbe(), djo.rightProbe(), djo.workers(), null, steps,
                     djo.leftFilter(), djo.rightFilter(),
                     djo.firstColumns(), djo.links().get(0).rightColumns(), aliases,
-                    djo.links().get(0).algorithm());
+                    djo.links().get(0).algorithm(), joinFilter);
         }
 
         String name = "DistributedJoinWindowChain[groups=" + steps.size()
@@ -10797,6 +10952,14 @@ public final class Planner {
             break;
         }
         if (!(cur.operator() instanceof WindowChainCarrier carrier)) return null;
+        // ★载体已挂终态聚合段（窗口→聚合）时，其输出列已变成「分组键 + 聚合列」，而链上各窗口步
+        //   仍在<b>聚合之前</b>执行 —— 把外层窗口追加进链会被静默算在聚合前的明细行上（错列 / 错行）。
+        //   这类形状必须让外层窗口回到聚合结果上单独规划（下面回退 Master），禁止扩展。
+        if (cur.operator() instanceof AbstractDistributedOperator ado
+                && (ado.terminalPartialAggregate() != null || ado.terminalReshuffleAggregate() != null)) {
+            reportFallback("窗口追加：上游窗口链已挂终态聚合段（窗口→聚合），外层窗口不下沉");
+            return null;
+        }
         List<FragmentSpec.WindowStep> existing = carrier.windowSteps();
         if (existing == null || existing.isEmpty()) return null;
         // DistributedChainedOperator 的单组窗口 followUp 没有独立链字段（replaceWindowSteps 只取末组），
@@ -10917,6 +11080,42 @@ public final class Planner {
         String name = "DistributedWindowChain[groups=" + steps.size()
                 + ", workers=" + workers.size() + ", partitions=" + partitions + "]";
         return new PhysicalNode(name, op, outCols, List.of());
+    }
+
+    /**
+     * 尝试构建分布式 <b>UNION ALL → 多窗口分组链</b>：UNION 两腿在 Master 侧流式对齐拼接后，
+     * 按首组窗口键哈希分区直推各 Worker 的窗口交换（{@link DistributedUnionWindowOperator}），
+     * 组间按下一组键在 Worker 内重分区 —— 窗口排序 / 计算 / 溢写全部在 Worker，中间结果不回
+     * Master。
+     *
+     * <p>窗口键 / 值参数表达式由泵在重分区前物化为合成列（首组由 Master 物化，后续组由各
+     * Worker 发送端物化，见 {@link #toDistributedWindowStep}）；屏障是「同一 PARTITION BY 键
+     * 恒落唯一桶」，因此各 Worker 输出并集即全局正确结果。</p>
+     */
+    private PhysicalNode tryBuildUnionWindowChain(PhysicalNode upstream,
+                                                  List<List<WindowUnit>> groups,
+                                                  List<WorkerRegistration> workers) {
+        if (context.workerGateway() == null || !context.workerGateway().supportsExchangePush()) {
+            return null;
+        }
+        if (!isUnionSource(upstream)) {
+            return null;
+        }
+        int partitions = Math.max(1, context.parallelism());
+        long memoryLimit = context.memoryLimit();
+        List<FragmentSpec.WindowStep> steps = new ArrayList<>();
+        List<String> inputColumns = new ArrayList<>(upstream.outputColumns());
+        for (List<WindowUnit> group : groups) {
+            FragmentSpec.WindowStep step = toDistributedWindowStep(inputColumns, group, memoryLimit, partitions);
+            steps.add(step);
+            inputColumns = step.outputColumns();
+        }
+        String queryId = "query-" + Long.toHexString(System.nanoTime());
+        DistributedUnionWindowOperator op = new DistributedUnionWindowOperator(
+                queryId, upstream.operator(), steps, partitions, context.workerGateway(), workers);
+        String name = "DistributedUnionWindowChain[groups=" + steps.size()
+                + ", workers=" + workers.size() + ", partitions=" + partitions + "]";
+        return new PhysicalNode(name, op, inputColumns, List.of());
     }
 
     /**
@@ -11131,6 +11330,16 @@ public final class Planner {
                                                                  List<List<WindowUnit>> groups,
                                                                  List<WorkerRegistration> workers) {
         Operator op = upstream.operator();
+        // 单 join 零交换聚合（DistributedChainedOperator + AggregateStep followUp）：同样是
+        // 「后续计算边界」，整条 join→聚合→窗口 重建为 join 源 AWO（聚合按分组键重哈希后留在
+        // Worker，窗口就地叠加）。同 Worker 二级聚合（partialFollowUp）暂无对应通道 → 保持回退。
+        if (op instanceof DistributedChainedOperator dco
+                && dco.followUp() instanceof FragmentSpec.AggregateStep) {
+            if (dco.windowChain() != null || dco.partialFollowUp() != null) {
+                return null;
+            }
+            return rebuildChainedAggregateWindow(dco, upstream, groups, workers);
+        }
         if (!(op instanceof DistributedJoinOperator djo)
                 || !(djo.followUp() instanceof FragmentSpec.AggregateStep agg)
                 || !djo.windowChain().isEmpty()
@@ -11168,6 +11377,54 @@ public final class Planner {
         outCols.addAll(inputColumns.subList(aggColumns.size(), inputColumns.size()));
         String name = "DistributedAggregateWindowChain[groups=" + steps.size()
                 + ", workers=" + workers.size() + ", partitions=" + partitions + ", join]";
+        return new PhysicalNode(name, rebuilt, outCols, List.of());
+    }
+
+    /**
+     * 单 join 零交换聚合（{@link DistributedChainedOperator} + {@code AggregateStep}）之上的
+     * 窗口链整段下沉：以该算子持有的单条 join 侧信息重建「join 源」的
+     * {@link DistributedAggregateWindowOperator} —— join 输出按分组键二次 shuffle 后聚合留在
+     * Worker，再按窗口键重哈希进入窗口链；数据不回 Master 中转，窗口不再回退单机。
+     */
+    private PhysicalNode rebuildChainedAggregateWindow(DistributedChainedOperator dco,
+                                                       PhysicalNode upstream,
+                                                       List<List<WindowUnit>> groups,
+                                                       List<WorkerRegistration> workers) {
+        FragmentSpec.AggregateStep agg = (FragmentSpec.AggregateStep) dco.followUp();
+        List<AggregationSpec> aggs = new ArrayList<>(agg.aggregations().size());
+        for (FragmentSpec.AggregationDto dto : agg.aggregations()) {
+            aggs.add(aggregationSpecFromDto(dto));
+        }
+        int partitions = Math.max(1, context.parallelism());
+        long memoryLimit = context.memoryLimit();
+        List<String> aggColumns = List.copyOf(upstream.outputColumns());
+        List<String> inputColumns = new ArrayList<>(aggColumns);
+        List<FragmentSpec.WindowStep> steps = new ArrayList<>();
+        for (List<WindowUnit> group : groups) {
+            FragmentSpec.WindowStep step = toDistributedWindowStep(
+                    inputColumns, group, memoryLimit, partitions);
+            steps.add(step);
+            inputColumns = step.outputColumns();
+        }
+        // 本路径把 join 输出按分组键重哈希（非共分区）：广播结论（probe 侧就地分桶）不成立，
+        // 降级哈希（只是标注，执行同为 HashJoin）。
+        StageScheduler.JoinLink link = new StageScheduler.JoinLink(
+                dco.leftKeys(), dco.rightKeys(), dco.joinType(),
+                dco.rightCatalog(), dco.rightSchema(), dco.rightTable(), dco.rightProbe(),
+                dco.rightFilter(), dco.joinAlgorithm(), dco.rightColumns(), null, null, null);
+        List<StageScheduler.JoinLink> links = StageScheduler.downgradeBroadcast(List.of(link));
+
+        String queryId = "query-" + Long.toHexString(System.nanoTime());
+        Operator rebuilt = new DistributedAggregateWindowOperator(queryId,
+                dco.leftCatalog(), dco.leftSchema(), dco.leftTable(), dco.leftKeys(),
+                dco.leftProbe(), dco.leftFilter(), links,
+                agg.keyColumns(), aggs, agg.caseProjections(), memoryLimit,
+                partitions, context.workerGateway(), workers, dco.firstColumns(), steps);
+
+        List<String> outCols = new ArrayList<>(aggColumns);
+        outCols.addAll(inputColumns.subList(aggColumns.size(), inputColumns.size()));
+        String name = "DistributedAggregateWindowChain[groups=" + steps.size()
+                + ", workers=" + workers.size() + ", partitions=" + partitions + ", chained]";
         return new PhysicalNode(name, rebuilt, outCols, List.of());
     }
 
@@ -11516,6 +11773,10 @@ public final class Planner {
                 // 聚合→窗口链（聚合结果就地喂窗口，不回 Master）
                 if (chain == null) {
                     chain = tryBuildAggregateWindowChain(upstream, groupList, healthy);
+                }
+                // UNION ALL→窗口链（Master 对齐流按窗口键重分区直推 Worker，窗口全程在 Worker）
+                if (chain == null) {
+                    chain = tryBuildUnionWindowChain(upstream, groupList, healthy);
                 }
                 // 既有窗口链→窗口（窗口后仅列裁剪投影）：把本层各组追加到链尾，组间 Worker 内重分区
                 if (chain == null) {

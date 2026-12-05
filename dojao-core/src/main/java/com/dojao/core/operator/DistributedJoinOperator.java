@@ -72,6 +72,11 @@ public class DistributedJoinOperator extends AbstractDistributedOperator
      * 1 行 partial，Master 侧 {@code PartialAggregationMergeOperator} 合并。null = 无。
      */
     private FragmentSpec.AggregateStep partialFollowUp;
+    /**
+     * join 输出上的残余 WHERE（跨表 / 反连接保留侧谓词，可 null）：Worker 在最末层本地 join
+     * （含外连接消歧副本）之后、按窗口键重分区之前逐行执行。仅窗口链舞台使用。
+     */
+    private String postJoinFilter;
 
     /**
      * 单 join 便捷构造：等价于 {@code links=[JoinLink(..., rightKeys, ...)]} 的 1 元素链。
@@ -258,6 +263,23 @@ public class DistributedJoinOperator extends AbstractDistributedOperator
                                    List<StageScheduler.DerivedSource> sources,
                                    List<FragmentSpec.WindowStep> windowChain,
                                    List<FragmentSpec.JoinAlias> outputAliases) {
+        this(queryId, firstCatalog, firstSchema, firstTable, firstLeftKeys, firstProbe, firstFilter,
+                links, memoryLimit, numPartitions, gateway, workers, followUp, firstColumns, sources,
+                windowChain, outputAliases, null);
+    }
+
+    /** 全参构造 + <b>join 输出残余 WHERE</b>（Worker 在最末层 join/别名之后、窗口重分区之前执行）。 */
+    public DistributedJoinOperator(String queryId,
+                                   String firstCatalog, String firstSchema, String firstTable,
+                                   List<String> firstLeftKeys, DojaoConnector firstProbe,
+                                   String firstFilter,
+                                   List<JoinLink> links, long memoryLimit, int numPartitions,
+                                   WorkerGateway gateway, List<WorkerRegistration> workers,
+                                   FragmentSpec.FollowUp followUp, List<String> firstColumns,
+                                   List<StageScheduler.DerivedSource> sources,
+                                   List<FragmentSpec.WindowStep> windowChain,
+                                   List<FragmentSpec.JoinAlias> outputAliases,
+                                   String postJoinFilter) {
         super("DistributedJoin", queryId, numPartitions, gateway, workers);
         this.firstCatalog = firstCatalog;
         this.firstSchema = firstSchema;
@@ -272,6 +294,7 @@ public class DistributedJoinOperator extends AbstractDistributedOperator
         this.sources = sources;
         this.windowChain = windowChain == null ? List.of() : List.copyOf(windowChain);
         this.outputAliases = outputAliases == null ? List.of() : List.copyOf(outputAliases);
+        this.postJoinFilter = postJoinFilter == null || postJoinFilter.isBlank() ? null : postJoinFilter;
     }
 
     @Override
@@ -280,7 +303,7 @@ public class DistributedJoinOperator extends AbstractDistributedOperator
                 queryId, workers, numPartitions,
                 firstCatalog, firstSchema, firstTable, firstLeftKeys, firstProbe, firstFilter,
                 links, memoryLimit, followUp, firstColumns, sources, windowChain, outputAliases,
-                partialFollowUp);
+                partialFollowUp, postJoinFilter);
         // 片段已在 planJoinChain 内按反死锁顺序排好：最终 Consumer → 中间层逆序 → 基表 Producers
         for (FragmentSpec fragment : withTerminal(stage.fragments())) {   // 分布式写 SinkStep + top-N 截断尾
 
@@ -370,6 +393,10 @@ public class DistributedJoinOperator extends AbstractDistributedOperator
                     + (w.filter() != null ? " preFilter=[" + w.filter().describe() + "]" : "")
                     + (g == 0 ? " (join 输出重分区)" : " (上一组窗口输出重分区)"));
         }
+        if (postJoinFilter != null) {
+            out.add("post-join filter: " + postJoinFilter
+                    + " (executed on worker after join, before window repartition)");
+        }
         return out;
     }
 
@@ -450,10 +477,20 @@ public class DistributedJoinOperator extends AbstractDistributedOperator
      */
     public DistributedJoinOperator withWindowChain(List<FragmentSpec.WindowStep> steps,
                                                    List<FragmentSpec.JoinAlias> aliases) {
+        return withWindowChain(steps, aliases, null);
+    }
+
+    /**
+     * 同上 + <b>join 输出残余 WHERE</b>：最末层 join（含别名）之后、窗口重分区之前执行
+     * （窗口 + join + 跨表 / 反连接残留谓词的场景不再回退 Master 窗口）。
+     */
+    public DistributedJoinOperator withWindowChain(List<FragmentSpec.WindowStep> steps,
+                                                   List<FragmentSpec.JoinAlias> aliases,
+                                                   String postJoinFilter) {
         requireBare("windowChain");
         return new DistributedJoinOperator(queryId, firstCatalog, firstSchema, firstTable,
                 firstLeftKeys, firstProbe, firstFilter, links, memoryLimit, numPartitions,
-                gateway, workers, null, firstColumns, sources, steps, aliases);
+                gateway, workers, null, firstColumns, sources, steps, aliases, postJoinFilter);
     }
 
     /**
@@ -479,6 +516,9 @@ public class DistributedJoinOperator extends AbstractDistributedOperator
     /** 外连接同名列消歧别名（空 = 无）。 */
     public List<FragmentSpec.JoinAlias> outputAliases() { return outputAliases; }
 
+    /** join 输出残余 WHERE（null = 无；诊断 / 探针）。 */
+    public String postJoinFilter() { return postJoinFilter; }
+
     /**
      * <b>全状态复制</b>：links / sources / followUp / windowChain / outputAliases 原样保留。
      *
@@ -488,7 +528,8 @@ public class DistributedJoinOperator extends AbstractDistributedOperator
     public DistributedJoinOperator copy() {
         DistributedJoinOperator copy = new DistributedJoinOperator(queryId, firstCatalog, firstSchema,
                 firstTable, firstLeftKeys, firstProbe, firstFilter, links, memoryLimit, numPartitions,
-                gateway, workers, followUp, firstColumns, sources, windowChain, outputAliases);
+                gateway, workers, followUp, firstColumns, sources, windowChain, outputAliases,
+                postJoinFilter);
         copy.partialFollowUp = this.partialFollowUp;
         return copy;
     }
@@ -518,7 +559,8 @@ public class DistributedJoinOperator extends AbstractDistributedOperator
         // 构造器 —— 它会把派生流水线与别名静默清空，三表 join 静默 NULL 的历史根因）。
         return new DistributedJoinOperator(queryId, firstCatalog, firstSchema, firstTable,
                 firstLeftKeys, firstProbe, firstFilter, links, memoryLimit, numPartitions,
-                gateway, workers, step, firstColumns, sources, windowChain, outputAliases);
+                gateway, workers, step, firstColumns, sources, windowChain, outputAliases,
+                postJoinFilter);
     }
 
     @Override

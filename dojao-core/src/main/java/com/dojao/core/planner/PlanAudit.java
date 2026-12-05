@@ -6,6 +6,7 @@ import com.dojao.core.operator.DistributedChainedOperator;
 import com.dojao.core.operator.DistributedDerivedJoinOperator;
 import com.dojao.core.operator.DistributedJoinAggregationOperator;
 import com.dojao.core.operator.DistributedJoinOperator;
+import com.dojao.core.operator.DistributedUnionAggregationOperator;
 import com.dojao.core.operator.FragmentSpec;
 import com.dojao.core.operator.HashAggregationOperator;
 import com.dojao.core.operator.WindowChainCarrier;
@@ -191,6 +192,8 @@ public final class PlanAudit {
         } else if (op instanceof DistributedDerivedJoinOperator ddjo) {
             n += ddjo.aggregations().size();
             n += ddjo.outerAggregations().size();   // 两级聚合派生体：外层聚合也是独立阶段
+        } else if (op instanceof DistributedUnionAggregationOperator uao) {
+            n += uao.aggregateStep().aggregations().size();   // UNION ALL 之上的终态聚合
         } else if (op instanceof HashAggregationOperator hao) {
             n += hao.getAggregations().size();
         }
