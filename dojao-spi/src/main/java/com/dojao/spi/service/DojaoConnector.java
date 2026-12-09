@@ -6,6 +6,8 @@ import com.dojao.spi.util.VarcharMapping;
 import com.dojao.common.data.Page;
 import com.dojao.common.util.PartitionPruner;
 import org.apache.arrow.vector.types.pojo.Field;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -25,6 +27,9 @@ import java.util.Optional;
  * @date 2026/7/11
  */
 public interface DojaoConnector extends DataSourceMetaService {
+
+    /** 切片规划降级日志（分区探测是纯优化，失败只降速、绝不能让查询失败）。 */
+    Logger PLAN_LOG = LoggerFactory.getLogger(DojaoConnector.class);
 
     /**
      * 分区元数据合成列：{@link #scanPartitionMetadata} 产出页里的行数列（BIGINT，精确值）。
@@ -602,6 +607,11 @@ public interface DojaoConnector extends DataSourceMetaService {
      * {@link Split#WHOLE}（无私有信息）的切片。谓词型连接器覆写 {@code planParallelScan} 即可，
      * 无需感知 {@code Split}；载荷型连接器（如 Hive）直接覆写本方法。</p>
      *
+     * <p><b>★fail-safe：探测失败降级单切片。</b>分区探测是纯优化，异常（拼错的探测 SQL、
+     * 权限不足、元数据查询失败……）一律在这里兜住，记 WARN 后返回空列表（调用方按
+     * 「无法分区」退化为单切片整表扫描）—— 优化路径绝不能拥有让整个查询失败的能力
+     * （生产事故：CK 范围探测 SQL 拼接错误让所有跨源 JOIN 以 Code: 62 失败）。</p>
+     *
      * <p><b>★分区裁剪落在这里。</b>本方法是「决定要读哪些扫描单元」的唯一入口，故有分区概念的数据源
      * 都在这一步按 {@code request.filterExpression()} 把不匹配的分区整个剔掉 —— 被剔掉的分区既不会
      * 出现在切片里、也不会被列目录 / 开文件，扫描量才真的省下来。做法见
@@ -615,13 +625,20 @@ public interface DojaoConnector extends DataSourceMetaService {
      * @return 切片列表；空 = 无法分区（调用方单切片整表扫描）
      */
     default List<ScanSlice> planSplits(ReadRequest request, int parallelism) {
-        List<ReadRequest> parts = planParallelScan(request, parallelism);
-        if (parts.isEmpty()) return List.of();
-        List<ScanSlice> out = new ArrayList<>(parts.size());
-        for (ReadRequest p : parts) {
-            out.add(ScanSlice.whole(p));
+        try {
+            List<ReadRequest> parts = planParallelScan(request, parallelism);
+            if (parts.isEmpty()) return List.of();
+            List<ScanSlice> out = new ArrayList<>(parts.size());
+            for (ReadRequest p : parts) {
+                out.add(ScanSlice.whole(p));
+            }
+            return out;
+        } catch (RuntimeException e) {
+            // 优化路径绝不能拥有让查询失败的能力：探测异常 → WARN + 单切片整表扫描
+            PLAN_LOG.warn("[planSplits] 切片规划失败，降级单切片整表扫描：{}.{}.{} 并行度={}",
+                    request.catalog(), request.schema(), request.table(), parallelism, e);
+            return List.of();
         }
-        return out;
     }
 
     /**

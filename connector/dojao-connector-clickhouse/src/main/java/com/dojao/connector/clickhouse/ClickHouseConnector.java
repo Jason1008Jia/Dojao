@@ -23,6 +23,8 @@ import org.apache.arrow.vector.types.FloatingPointPrecision;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.util.Text;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.sql.*;
 import java.util.*;
@@ -47,6 +49,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
 
+    private static final Logger LOG = LoggerFactory.getLogger(ClickHouseConnector.class);
+
     /**
      * 读查询的服务端块大小上限（{@code SETTINGS max_block_size}）。
      *
@@ -58,7 +62,8 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
     private static final int READ_MAX_BLOCK_SIZE = 4096;
 
     /**
-     * 读方向一致性设置（追加到读查询的 {@code SETTINGS} 子句）。
+     * 读方向一致性设置（{@code SETTINGS} 子句中的<b>一项</b>，不含前后逗号 —— 多设置项拼接
+     * 由调用方加 {@code ", "}）。
      *
      * <p>CK 的 Distributed 表默认按负载随机挑副本：同一张表的「范围探测（MIN/MAX）」
      * 与数据分片可能落在<b>不同状态的副本</b>上 —— 探测算出的上界偏小，超出部分的分片
@@ -66,11 +71,16 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
      * 误报成对端缺失，线上已出现过该事故）。{@code load_balancing='in_order'} 固定按
      * 配置顺序取副本，保证同一连接上的探测与所有分片读到同一份视图。</p>
      *
+     * <p><b>严禁把设置项作为裸逗号拼进 FROM 子句</b>：历史事故中常量自带前导逗号，
+     * 拼出 {@code FROM t, load_balancing='in_order'}，ClickHouse 把逗号后内容当作第二张表
+     * 解析 → {@code Code: 62 SYNTAX_ERROR}，所有跨源 JOIN 100% 失败（纯优化性质的探测
+     * 让整个查询 fail）。</p>
+     *
      * <p>注意：这不能消除<b>异步复制本身</b>的滞后窗口（刚写入 b 的数据此时去反连接仍可能
      * 读不到）。需要「读己之写」时应在集群侧开启 quorum 写入 / sequential consistency。
      * 非 Replicated 表 / 单机 CK 上该设置无副作用。</p>
      */
-    private static final String READ_CONSISTENCY_SETTINGS = ", load_balancing='in_order'";
+    private static final String READ_CONSISTENCY_SETTINGS = "load_balancing='in_order'";
 
     /** 此连接器的 catalog 名称（对外暴露的 catalog 标识）。 */
     private final String catalogName;
@@ -867,8 +877,8 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
         return SqlFunctionRenames.rewrite(conjunct, PREDICATE_FUNCTIONS);
     }
 
-    /** 构建 SELECT SQL。 */
-    private String buildReadSql(ReadRequest request) {
+    /** 构建 SELECT SQL（包内可见：探针直接断言 SETTINGS 拼接形态）。 */
+    static String buildReadSql(ReadRequest request) {
         StringBuilder sql = new StringBuilder("SELECT ");
         List<String> selectCols = request.columns().orElse(List.of());
         if (selectCols.isEmpty()) {
@@ -889,7 +899,7 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
         }
         // 服务端块大小必须显式压小，见 READ_MAX_BLOCK_SIZE（宽行表按默认块解码 = 爆 Java 堆）
         sql.append(" SETTINGS max_block_size=").append(READ_MAX_BLOCK_SIZE)
-                .append(READ_CONSISTENCY_SETTINGS);
+                .append(", ").append(READ_CONSISTENCY_SETTINGS);
         return sql.toString();
     }
 
@@ -994,13 +1004,15 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
      */
     @Override
     public long[] getPartitionKeyRange(String schema, String table, String pkColumn) {
+        String sql = buildRangeProbeSql(schema, table, pkColumn);
+        // 探测 SQL 全文进 DEBUG 日志：拼接错误类缺陷（Code: 62 事故）才能一眼定位，
+        // 不必再靠 ClickHouse 报错的偏移量反推。
+        LOG.debug("[CK] 范围探测 SQL（{}.{}.{}）：{}", schema, table, pkColumn, sql);
         try (Connection conn = getConnection();
              Statement stmt = conn.createStatement();
-             ResultSet rs = stmt.executeQuery(
-                     "SELECT MIN(" + quoteIdent(pkColumn) + "), MAX(" + quoteIdent(pkColumn) + ")"
-                     + " FROM " + quoteIdent(schema) + "." + quoteIdent(table)
-                     + " SETTINGS" + READ_CONSISTENCY_SETTINGS)) {
+             ResultSet rs = stmt.executeQuery(sql)) {
             if (rs.next()) {
+                // 全 NULL 列（Nullable）时 MIN/MAX 返回 NULL → getLong 得 0 → 退单切片，不 NPE
                 return new long[]{rs.getLong(1), rs.getLong(2)};
             }
         } catch (SQLException e) {
@@ -1008,6 +1020,18 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
                     "Failed to get range for: " + schema + "." + table + "." + pkColumn, e);
         }
         return new long[]{0, 0};
+    }
+
+    /**
+     * 范围探测 SQL。设置项必须走 {@code SETTINGS} 关键字（探测与分片读要同一副本视图，
+     * 见 {@link #READ_CONSISTENCY_SETTINGS}），且多个设置项以逗号在 {@code SETTINGS}
+     * <b>之后</b>分隔 —— 绝不能拼成 {@code FROM 表, key=value}（那会被解析为第二张表，
+     * {@code Code: 62 SYNTAX_ERROR}）。
+     */
+    static String buildRangeProbeSql(String schema, String table, String column) {
+        return "SELECT MIN(" + quoteIdent(column) + "), MAX(" + quoteIdent(column) + ")"
+                + " FROM " + quoteIdent(schema) + "." + quoteIdent(table)
+                + " SETTINGS " + READ_CONSISTENCY_SETTINGS;
     }
 
     /** 是否可作范围切分键的<b>整型</b>列（取舍见 {@link #isIntegerType}）。 */
@@ -1036,7 +1060,34 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
      * uint64/128/256 可超出 {@code long} 的表示范围，同样拒绝。</p>
      */
     private static boolean isIntegerType(String chType) {
-        if (chType == null) return false;
+        return switch (baseType(chType)) {
+            case "int8", "int16", "int32", "int64",
+                 "uint8", "uint16", "uint32",
+                 "bool", "boolean" -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * 是否可作「投影兜底」范围切分键的整型：在 {@link #isIntegerType} 基础上<b>排除 8 位整型</b>
+     * （{@code Int8}/{@code UInt8}/{@code Bool}）。
+     *
+     * <p>这类列是业务标志位（{@code VERSION}/{@code status}），基数只有几个值，即使 SQL 拼对了
+     * 也切不出有效区间（并行度仍接近 1），探测纯属浪费；线上事故里被误选成切分键的正是
+     * {@code Nullable(Int8)} 的 {@code VERSION}。索引对齐路径（主键 / sorting_key）不受此限：
+     * 范围顺序与索引顺序一致，低基数也高效。</p>
+     */
+    static boolean isSplitFriendlyIntegerType(String chType) {
+        if (!isIntegerType(chType)) return false;
+        return switch (baseType(chType)) {
+            case "int8", "uint8", "bool", "boolean" -> false;
+            default -> true;
+        };
+    }
+
+    /** 剥掉 {@code Nullable(...)} 包装与类型参数后的小写基础类型名（null → 空串）。 */
+    private static String baseType(String chType) {
+        if (chType == null) return "";
         String t = chType.trim();
         while (t.startsWith("Nullable(") && t.endsWith(")")) {
             t = t.substring("Nullable(".length(), t.length() - 1).trim();
@@ -1044,12 +1095,7 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
         String base = t.toLowerCase(Locale.ROOT);
         int paren = base.indexOf('(');
         if (paren > 0) base = base.substring(0, paren).trim();
-        return switch (base) {
-            case "int8", "int16", "int32", "int64",
-                 "uint8", "uint16", "uint32",
-                 "bool", "boolean" -> true;
-            default -> false;
-        };
+        return base;
     }
 
     private static boolean isNullableType(String chType) {
@@ -1059,11 +1105,22 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
     /** 范围切分键；{@code nullable} 为真时必须补一个 {@code IS NULL} 分片，否则 NULL 行漏读。 */
     private record IntegerColumn(String name, boolean nullable) {}
 
-    // ==================== 并行扫描分区（主键整型 → 任意整型列） ====================
+    // ============ 并行扫描分区（主键整型 → ORDER BY 首键 → 投影整型列） ============
 
     /**
-     * 分区策略：主键可做整型范围切分则用主键，否则找第一个整型列做范围切分；都没有则返回空，
-     * 由调用方退化为<b>单切片整表扫描</b>。
+     * 分区策略（按与 ClickHouse 物理布局的匹配度排序）：
+     * <ol>
+     *   <li><b>主键裸整型列</b>（{@link #getPartitionKey}，SPI 默认链）；</li>
+     *   <li><b>{@code ORDER BY} 首键</b>（{@link #findSortKeyColumn}）—— MergeTree 的真实索引，
+     *       范围谓词落在排序键上按索引局部扫描；</li>
+     *   <li><b>投影内的非 8 位整型列</b>（{@link #findProjectedIntegerColumn}）—— 只看查询真正
+     *       用到的列，不发与查询无关的探测；8 位整型是低基数标志位，切不出有效区间；</li>
+     *   <li>都没有则返回空，由调用方退化为<b>单切片整表扫描</b>。</li>
+     * </ol>
+     *
+     * <p>旧策略「第一个整型列」是按关系型数据库惯性移植的（RDBMS 有自增数值主键，按主键切区间
+     * 天然合理）：它忽略投影 / 基数 / 可空性 / 物理布局，选中 {@code Nullable(Int8)} 的
+     * {@code VERSION} 这类列 —— 与 ORDER BY / 分区边界不对齐，每个分片都可能全表扫（N 倍放大）。</p>
      *
      * <p><b>为什么砍掉 LIMIT/OFFSET 兜底。</b>无 {@code ORDER BY} 的
      * {@code LIMIT n OFFSET m} 在 Distributed 表上不保证稳定顺序（多分片合并 + 并行读），
@@ -1072,6 +1129,9 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
      *
      * <p><b>NULL 行必须单独兜。</b>{@code col >= a AND col <= b} 对 NULL 恒不成立，可空列的
      * 范围分片天然覆盖不到 NULL 行；不补 {@code col IS NULL} 分片就会静默少行。</p>
+     *
+     * <p><b>探测失败是安全的。</b>任何异常都会在 SPI 的 {@code planSplits} 兜住并降级为单切片
+     * 整表扫描（优化路径绝不能让查询失败）。</p>
      */
     @Override
     public List<ReadRequest> planParallelScan(ReadRequest request, int parallelism) {
@@ -1084,7 +1144,8 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
             }
             return pkPartitions;
         }
-        Optional<IntegerColumn> col = findIntegerColumn(request.schema(), request.table());
+        Optional<IntegerColumn> col = findSortKeyColumn(request.schema(), request.table());
+        if (col.isEmpty()) col = findProjectedIntegerColumn(request);
         if (col.isEmpty()) return List.of();
         long[] range = getPartitionKeyRange(request.schema(), request.table(), col.get().name());
         if (range[0] >= range[1]) return List.of();
@@ -1093,21 +1154,105 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
         return col.get().nullable() ? withNullPartition(request, col.get().name(), parts) : parts;
     }
 
-    /** 找第一个整型列：优先 NOT NULL（type 无 Nullable(...) 包装，最接近隐式主键），否则任意整型列。 */
-    private Optional<IntegerColumn> findIntegerColumn(String schema, String table) {
+    /**
+     * 表 {@code ORDER BY} 键（{@code system.tables.sorting_key}）里的首个<b>裸整型列</b>。
+     *
+     * <p>MergeTree 的 {@code primary_key} 常为空 / {@code tuple()}（未显式声明时按排序键前缀取），
+     * 真实索引定义在 sorting_key 上，故主键不可用时在这里兜底。表达式键（{@code toDate(ts)} /
+     * {@code cityHash64(k)}）没法用范围谓词表达，丢弃找下一个。</p>
+     */
+    private Optional<IntegerColumn> findSortKeyColumn(String schema, String table) {
+        try (Connection conn = getConnection();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT sorting_key FROM system.tables WHERE database = ? AND name = ?")) {
+            ps.setString(1, schema);
+            ps.setString(2, table);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return Optional.empty();
+                for (String candidate : bareSortKeyItems(rs.getString(1))) {
+                    if (isIntegerColumn(schema, table, candidate)) {
+                        return Optional.of(new IntegerColumn(candidate,
+                                isNullableColumn(schema, table, candidate)));
+                    }
+                }
+                return Optional.empty();
+            }
+        } catch (SQLException e) {
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * 把 {@code sorting_key}（形如 {@code id} / {@code (a, b)} / {@code tuple()} /
+     * {@code toDate(ts)}）拆成顶层项，只保留裸标识符 —— 表达式键无法用范围谓词表达。
+     */
+    static List<String> bareSortKeyItems(String sortingKey) {
+        if (sortingKey == null) return List.of();
+        String s = sortingKey.trim();
+        if (s.isEmpty()) return List.of();
+        if (s.startsWith("(") && s.endsWith(")")) {
+            s = s.substring(1, s.length() - 1).trim();
+        }
+        List<String> items = new ArrayList<>();
+        int depth = 0;
+        int start = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '(') depth++;
+            else if (c == ')') depth--;
+            else if (c == ',' && depth == 0) {
+                addBareItem(items, s.substring(start, i));
+                start = i + 1;
+            }
+        }
+        addBareItem(items, s.substring(start));
+        return items;
+    }
+
+    private static void addBareItem(List<String> items, String item) {
+        String t = item.trim();
+        if (bareIdentifier(t)) items.add(t);
+    }
+
+    /** 裸标识符判定：只有这种形态的列名可以不加引号拼进 SQL（其余走反引号转义，见 {@link #quoteIdent}）。 */
+    static boolean bareIdentifier(String s) {
+        if (s == null || s.isEmpty()) return false;
+        char c0 = s.charAt(0);
+        if (!(c0 >= 'A' && c0 <= 'Z' || c0 >= 'a' && c0 <= 'z' || c0 == '_')) return false;
+        for (int i = 1; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (!(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+                    || c >= '0' && c <= '9' || c == '_')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * <b>投影内</b>第一个可切分整型列（{@link #isSplitFriendlyIntegerType}，NOT NULL 优先）。
+     * 投影为空（{@code SELECT *} / 未列裁剪）= 全列都在投影里，按列位置扫描全表列。
+     *
+     * <p>只看投影列是事故后的核心修正：旧实现探测 {@code VERSION} 而查询只投影 {@code ID}，
+     * 每张参与 JOIN 的 CK 表都白发一条与查询无关的全表 MIN/MAX。</p>
+     */
+    private Optional<IntegerColumn> findProjectedIntegerColumn(ReadRequest request) {
+        Set<String> projected = new HashSet<>(request.columns().orElse(List.of()));
+        boolean allColumns = projected.isEmpty();
         try (Connection conn = getConnection();
              PreparedStatement ps = conn.prepareStatement(
                      "SELECT name, type FROM system.columns"
                      + " WHERE database = ? AND table = ?"
                      + " ORDER BY position")) {
-            ps.setString(1, schema);
-            ps.setString(2, table);
+            ps.setString(1, request.schema());
+            ps.setString(2, request.table());
             try (ResultSet rs = ps.executeQuery()) {
                 IntegerColumn firstNullable = null;
                 while (rs.next()) {
-                    String type = rs.getString("type");
-                    if (!isIntegerType(type)) continue;
                     String column = rs.getString("name");
+                    if (!allColumns && !projected.contains(column)) continue;
+                    String type = rs.getString("type");
+                    if (!isSplitFriendlyIntegerType(type)) continue;
                     if (!isNullableType(type)) {
                         return Optional.of(new IntegerColumn(column, false));
                     }
