@@ -67,8 +67,8 @@ public final class MetadataExecutor {
     }
 
     /**
-     * 该逻辑计划是否由本执行器处理（SHOW CATALOGS / SCHEMAS / TABLES / COLUMNS / CREATE TABLE、
-     * DESCRIBE、USE、CREATE / DROP CATALOG、DROP TABLE、TRUNCATE TABLE 共 11 种）。
+     * 该逻辑计划是否由本执行器处理（SHOW CATALOGS / SCHEMAS / TABLES / COLUMNS / CREATE TABLE /
+     * CREATE CATALOG、DESCRIBE、USE、CREATE / DROP CATALOG、DROP TABLE、TRUNCATE TABLE 共 12 种）。
      */
     public static boolean handles(LogicalPlan plan) {
         return plan instanceof LogicalPlan.ShowCatalogs
@@ -76,6 +76,7 @@ public final class MetadataExecutor {
                 || plan instanceof LogicalPlan.ShowTables
                 || plan instanceof LogicalPlan.ShowColumns
                 || plan instanceof LogicalPlan.ShowCreateTable
+                || plan instanceof LogicalPlan.ShowCreateCatalog
                 || plan instanceof LogicalPlan.Describe
                 || plan instanceof LogicalPlan.Use
                 || plan instanceof LogicalPlan.CreateCatalog
@@ -98,6 +99,7 @@ public final class MetadataExecutor {
             case LogicalPlan.ShowColumns p -> showColumns(queryId, p.qualifiedName());
             case LogicalPlan.Describe p -> showColumns(queryId, p.qualifiedName());
             case LogicalPlan.ShowCreateTable p -> showCreateTable(queryId, p.qualifiedName());
+            case LogicalPlan.ShowCreateCatalog p -> showCreateCatalog(queryId, p);
             case LogicalPlan.Use p -> use(queryId, p);
             case LogicalPlan.CreateCatalog p -> createCatalog(queryId, p);
             case LogicalPlan.DropCatalog p -> dropCatalog(queryId, p);
@@ -284,6 +286,74 @@ public final class MetadataExecutor {
             sb.append("\n/* 数据源属性: ").append(p).append(" */");
         }
         return sb.toString();
+    }
+
+    // ==================== SHOW CREATE CATALOG ====================
+
+    /**
+     * catalog 的建库语句（单列 {@code Create Catalog}）：
+     * {@code CREATE CATALOG <name> USING <type> WITH ('k' = 'v', ...)}。
+     *
+     * <p>属性按注册时落库的<b>原文</b>打印（键的大小写、连接参数原样保留），输出的是
+     * <b>可原样重放</b>的语句 —— 改个名字即可再次执行 CREATE CATALOG。注意属性里可能含
+     * 账号密码等敏感项，因此只对可见者开放（私有 catalog 仅创建者可看）。</p>
+     *
+     * <p>归属 / 创建时间 / 更新时间不是 CREATE CATALOG 语法的一部分，放末尾块注释里仅作展示。</p>
+     */
+    private QueryResponse showCreateCatalog(String queryId, LogicalPlan.ShowCreateCatalog p) {
+        // catalog 名大小写不敏感：按存储里的规范名取定义（SHOW CATALOGS 列出的就是它）
+        String name = metaStore.canonicalRegisteredCatalog(p.name()).orElseThrow(() ->
+                new IllegalArgumentException("Catalog '" + p.name() + "' 不存在"));
+        if (!metaStore.isCatalogVisibleTo(name, viewer)) {
+            throw new IllegalStateException("Catalog '" + name + "' 属于其他用户，无权查看");
+        }
+        Catalog catalog = metaStore.getRegisteredCatalog(name).orElseThrow(() ->
+                new IllegalStateException("Catalog '" + name + "' 未注册或元数据缺失"));
+        QueryResponse.Builder b = result(queryId, "Create Catalog");
+        b.addRows(row(ddlOfCatalog(catalog)));
+        return b.build();
+    }
+
+    private String ddlOfCatalog(Catalog catalog) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("CREATE CATALOG ").append(catalog.name())
+                .append(" USING ").append(catalog.type());
+        Map<String, String> props = catalog.properties();
+        if (props != null && !props.isEmpty()) {
+            sb.append(" WITH (\n");
+            int i = 0;
+            for (Map.Entry<String, String> e : props.entrySet()) {
+                sb.append("  '").append(escapeQuote(e.getKey())).append("' = '")
+                        .append(escapeQuote(nullToEmpty(e.getValue()))).append('\'');
+                if (++i < props.size()) {
+                    sb.append(',');
+                }
+                sb.append('\n');
+            }
+            sb.append(')');
+        }
+        StringBuilder meta = new StringBuilder();
+        metaStore.catalogOwner(catalog.name()).ifPresent(o -> {
+            if (!o.isBlank()) {
+                meta.append("归属: ").append(o);
+            }
+        });
+        appendMeta(meta, "创建", catalog.createAt());
+        appendMeta(meta, "更新", catalog.updateAt());
+        if (meta.length() > 0) {
+            sb.append("\n/* ").append(meta).append(" */");
+        }
+        return sb.toString();
+    }
+
+    private static void appendMeta(StringBuilder meta, String label, String value) {
+        if (value == null || value.isBlank()) {
+            return;
+        }
+        if (meta.length() > 0) {
+            meta.append(", ");
+        }
+        meta.append(label).append(": ").append(value);
     }
 
     // ==================== DROP TABLE / TRUNCATE TABLE ====================

@@ -1096,8 +1096,76 @@ textarea:focus, textarea:focus-visible,
 .catalog-refresh-btn .cat-ico { width: 12px; height: 12px; display: block; }
 .catalog-refresh-btn:disabled { cursor: default; opacity: 0.6; }
 .catalog-refresh-btn.spinning { animation: catalog-spin .8s linear infinite; }
+/* 搜索按钮激活态（搜索条展开中）：与 hover 同款高亮，提示「再点一下收起」 */
+.catalog-refresh-btn[aria-expanded="true"] {
+  color: var(--accent-text); background: var(--accent-soft); border-color: var(--accent);
+}
 @keyframes catalog-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 .catalog-tree { flex: 1; overflow: auto; padding: 8px 6px 16px; }
+
+/* ========== Catalog 浏览搜索（js/catalog.js toggleCatalogSearch）========== */
+/* 搜索条：位于标题与目录树之间，放大镜一点即展开 */
+.catalog-search-row {
+  display: flex; align-items: center; gap: 4px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--bg1);
+}
+.catalog-search-input {
+  flex: 1; min-width: 0; height: 26px; padding: 0 8px;
+  font-family: inherit; font-size: 12px; color: var(--text);
+  background: var(--bg2); border: 1px solid var(--line); border-radius: var(--radius-xs);
+  outline: none;
+  transition: border-color .12s var(--ease);
+}
+.catalog-search-input:focus { border-color: var(--accent); }
+.catalog-search-input::placeholder { color: var(--text-faint); }
+.catalog-search-clear {
+  flex: 0 0 auto; width: 22px; height: 22px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 15px; line-height: 1; color: var(--text-faint);
+  background: transparent; border: 1px solid var(--line-soft); border-radius: var(--radius-xs);
+  cursor: pointer;
+  transition: color .12s var(--ease), background .12s var(--ease), border-color .12s var(--ease);
+}
+.catalog-search-clear:hover {
+  color: var(--accent-text); background: var(--accent-soft); border-color: var(--accent);
+}
+/* 结果区：与目录树二选一（搜索期间顶替树） */
+.catalog-search-results { flex: 1; overflow: auto; padding: 8px 6px 16px; }
+.catalog-search-item {
+  padding: 5px 8px; border-radius: var(--radius-xs);
+  cursor: pointer; white-space: nowrap;
+  transition: background .12s var(--ease), color .12s var(--ease);
+}
+.catalog-search-item:hover, .catalog-search-item.active { background: var(--accent-soft); }
+.catalog-search-item.dragging { opacity: 0.45; }
+.csi-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.csi-kind {
+  flex: 0 0 auto; padding: 0 5px; border-radius: 999px;
+  font-size: 10px; line-height: 16px; letter-spacing: 0.2px;
+  color: var(--text-faint); background: var(--bg3);
+  border: 1px solid var(--line-soft);
+}
+.csi-label {
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  font-family: var(--font-mono); font-size: 12.5px; color: var(--text-dim);
+}
+.catalog-search-item:hover .csi-label,
+.catalog-search-item.active .csi-label { color: var(--accent-text); }
+.csi-type {
+  flex: 0 0 auto; overflow: hidden; text-overflow: ellipsis;
+  font-family: var(--font-mono); font-size: 10px; color: var(--text-faint);
+}
+.csi-path {
+  overflow: hidden; text-overflow: ellipsis;
+  font-family: var(--font-mono); font-size: 10.5px; line-height: 15px;
+  color: var(--text-faint);
+}
+.catalog-search-hint {
+  padding: 6px 10px; font-size: 12px; color: var(--text-faint); white-space: normal;
+}
+.catalog-search-hint.error { color: var(--err); }
 
 .tree-node { font-size: 13px; }
 .tree-row {
@@ -2606,6 +2674,9 @@ textarea.sql-editor::-moz-selection { background: rgba(37, 99, 235, 0.26); color
 }
 .cc-input:focus {
   outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.cc-input[readonly] {
+  background: var(--bg3); color: var(--text-dim); cursor: not-allowed;
 }
 .cc-help { font-size: 11.5px; line-height: 1.55; color: var(--text-faint); word-break: break-word; }
 .cc-note {

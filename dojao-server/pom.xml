@@ -76,6 +76,12 @@
             <artifactId>dojao-connector-oracle</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- ClickHouse 连接器：解压膨胀系数契约探针用（列存压缩实测）。 -->
+        <dependency>
+            <groupId>com.dojao</groupId>
+            <artifactId>dojao-connector-clickhouse</artifactId>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>com.dojao</groupId>
             <artifactId>dojao-ui</artifactId>

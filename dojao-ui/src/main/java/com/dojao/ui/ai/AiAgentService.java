@@ -630,12 +630,27 @@ public final class AiAgentService {
     public void run(String message, List<ChatMessage> history, String viewer,
                     ReActListener listener, DdlConfirm confirm, ChartSink chartSink, FileSink fileSink,
                     Skill skill, Role role) {
+        run(message, history, viewer, listener, confirm, chartSink, fileSink, skill, role, null);
+    }
+
+    /**
+     * 跑一轮 ReAct 推理（带技能、角色与长期记忆块）。
+     *
+     * @param memoryBlock 注入系统提示词的「方言纠正记忆」段（可为 null/空 = 不注入）；
+     *                    位置在能力/函数清单之后、技能段之前
+     */
+    public void run(String message, List<ChatMessage> history, String viewer,
+                    ReActListener listener, DdlConfirm confirm, ChartSink chartSink, FileSink fileSink,
+                    Skill skill, Role role, String memoryBlock) {
         Role effective = role == null ? Role.ANALYST : role;
         List<AiTool> tools = filterToolsForRole(buildTools(viewer, confirm, chartSink, fileSink), effective);
         tools = filterTools(tools, skill == null ? null : skill.tools());
         // 前置告知「引擎能力 + 全部可用函数」——让模型一次性建立认知，避免反复试探/重试浪费 token。
         List<MonitorFunction> funcs = monitor == null ? List.of() : monitor.listFunctions(viewer);
         String base = composeBasePrompt(SYSTEM_PROMPT, funcs, effective);
+        if (memoryBlock != null && !memoryBlock.isBlank()) {
+            base = base + "\n\n" + memoryBlock;
+        }
         ReActAgent agent = new ReActAgent(model(), tools, composeSystemPrompt(base, skill), MAX_ITERATIONS);
         agent.run(history, message, listener);
     }

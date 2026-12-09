@@ -69,6 +69,8 @@ public final class PlanJsonSerializer {
                     .listField("qualifiedName", p.qualifiedName()).end(indent);
             case LogicalPlan.ShowCreateTable p -> writeNsDdl(sb, "ShowCreateTable", indent)
                     .listField("qualifiedName", p.qualifiedName()).end(indent);
+            case LogicalPlan.ShowCreateCatalog p -> writeCatalogDdl(sb, "ShowCreateCatalog", indent)
+                    .field("name", p.name()).end(indent);
             case LogicalPlan.Describe p -> writeNsDdl(sb, "Describe", indent)
                     .listField("qualifiedName", p.qualifiedName()).end(indent);
             case LogicalPlan.Explain p -> writeExplain(sb, p, indent);

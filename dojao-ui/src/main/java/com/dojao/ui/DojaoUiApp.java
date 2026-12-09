@@ -3,10 +3,14 @@ package com.dojao.ui;
 import com.dojao.ai.AiChatService;
 import com.dojao.ai.AiConfig;
 import com.dojao.ai.ReActListener;
+import com.dojao.ai.memory.MemoryEntry;
+import com.dojao.ai.memory.MemoryStore;
+import com.dojao.ai.memory.MemoryVerifyService;
 import com.dojao.grammar.analyzer.SemanticAnalyzer;
 import com.dojao.grammar.analyzer.exception.SemanticException;
 import com.dojao.grammar.analyzer.plan.LogicalPlan;
 import com.dojao.grammar.optimize.Optimizer;
+import com.dojao.metastore.CatalogDef;
 import com.dojao.metastore.MetaStore;
 import com.dojao.metastore.MetaStoreType;
 import com.dojao.ui.ai.AiAgentService;
@@ -17,6 +21,7 @@ import com.dojao.ui.ai.AiMentions;
 import com.dojao.ui.ai.AiSessionStore;
 import com.dojao.ui.ai.FileParser;
 import com.dojao.ui.ai.AiTurns;
+import com.dojao.ui.ai.MemoryTriggers;
 import com.dojao.ui.ai.SkillStore;
 import com.dojao.ui.auth.AuthStore;
 import com.dojao.ui.auth.Role;
@@ -37,6 +42,7 @@ import com.dojao.ui.monitor.MonitorSubmit;
 import com.dojao.ui.monitor.MonitorViews;
 import com.dojao.ui.monitor.QueryMonitor;
 import com.dojao.common.util.Errors;
+import com.dojao.spi.bean.Catalog;
 import com.dojao.spi.bean.Column;
 import com.dojao.spi.service.ConnectorFactory;
 import com.dojao.spi.service.ConnectorRegistry;
@@ -60,6 +66,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -146,6 +153,11 @@ public final class DojaoUiApp {
      * 在 {@link #start} 创建、{@link #stop} 关闭；重建 AI 服务时复用同一实例，已生成文件不丢。
      */
     private AiFileStore aiFileStore;
+    /**
+     * AI 长期记忆（用户级 + 全局级的 Dojao SQL 方言纠正规则）：文件存储在
+     * {@code system.ui.memory.dir}（默认 {@code ./data/ai-memory}），见 {@link MemoryStore}。
+     */
+    private MemoryStore aiMemoryStore;
     /** AI 流式推理的后台执行器（daemon，避免阻塞请求线程池）。 */
     private ExecutorService aiExecutor;
     /** 待确认的 DDL：streamId → 用户决策队列（由 {@code POST /api/ai/confirm} 投递 true/false）。 */
@@ -240,6 +252,9 @@ public final class DojaoUiApp {
         aiSkillStore = SkillStore.open(AuthStore.defaultDbPath());
         // AI 导出文件存储：系统临时目录（按登录用户隔离、TTL 过期清理）。
         aiFileStore = new AiFileStore();
+        // AI 长期记忆：文件存储（global.md + <owner>.md），目录 -Dsystem.ui.memory.dir 覆盖。
+        aiMemoryStore = new MemoryStore(
+                Path.of(System.getProperty("system.ui.memory.dir", "./data/ai-memory")));
         // AI 流式推理后台执行器（daemon：随 JVM 退出，不拖住关闭）。
         aiExecutor = Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r, "dojao-ai-agent");
@@ -291,9 +306,12 @@ public final class DojaoUiApp {
         app.get("/api/logs", this::logs);
 
         // API: 新建 catalog 向导（连接器卡片清单 / 测试连接 / 执行 CREATE CATALOG）
+        //      以及目录树右键「编辑 Catalog」（读取当前配置 / 更新连接属性）
         app.get("/api/connectors", this::listConnectors);
         app.post("/api/catalog/test", this::testCatalogConnection);
         app.post("/api/catalog", this::createCatalog);
+        app.get("/api/catalog/{name}", this::catalogDetail);
+        app.put("/api/catalog/{name}", this::updateCatalog);
         app.delete("/api/catalog/{name}", this::deleteCatalog);
 
         // API: 元数据目录树（catalog → schema → table，首页左侧）
@@ -343,6 +361,12 @@ public final class DojaoUiApp {
         app.get("/api/ai/skills/{id}", this::aiSkillGet);
         app.post("/api/ai/skills/{id}", this::aiSkillUpdate);
         app.delete("/api/ai/skills/{id}", this::aiSkillDelete);
+
+        // API: AI 记忆（用户级 + 全局级 Dojao SQL 方言纠正规则，文件落 system.ui.memory.dir）
+        app.get("/api/ai/memory", this::aiMemoryList);
+        app.post("/api/ai/memory", this::aiMemoryAdd);
+        app.get("/api/ai/memory/preview", this::aiMemoryPreview);
+        app.delete("/api/ai/memory/{id}", this::aiMemoryDelete);
 
         System.out.println("Dojao UI started at http://localhost:" + port);
     }
@@ -1083,6 +1107,84 @@ public final class DojaoUiApp {
         }
     }
 
+    /**
+     * GET /api/catalog/{name} —— 目录树「编辑 Catalog」弹窗的预填数据：
+     * 连接器类型 + 表单字段键 → 当前值。
+     *
+     * <p>属性从元数据库读（值可能含密码 —— 只回给已登录会话，且对象是属主 / 管理员：
+     * 私有 catalog 对其他人不可见，按「不存在」处理，不泄露存在性）。</p>
+     */
+    private void catalogDetail(Context ctx) {
+        try {
+            String name = CatalogCreateSupport.requireName(ctx.pathParam("name"));
+            Catalog def = requireVisibleCatalog(ctx, name);
+            if (def == null) return;
+            ConnectorFactory factory = connectorFactory(def.type());
+            CatalogCreateSupport.CatalogConnector connector =
+                    CatalogCreateSupport.describe(factory, MetaStore.connectorRegistry().origins().get(def.type()));
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("name", name);
+            body.put("type", def.type());
+            body.put("values", CatalogCreateSupport.currentValues(connector, def.properties()));
+            ctx.json(body);
+        } catch (IllegalArgumentException e) {
+            ctx.status(400).json(Map.of("error", e.getMessage()));
+        } catch (Exception e) {
+            log.warn("[catalog] 读取 catalog 配置失败: {}", Errors.describe(e));
+            ctx.status(500).json(Map.of("error", Errors.describe(e)));
+        }
+    }
+
+    /**
+     * PUT /api/catalog/{name} —— body {values}；更新 catalog 的连接属性（连接器类型不变）。
+     *
+     * <p>引擎没有 ALTER CATALOG：这里走 {@link MetaStore#registerConnector} 的
+     * 「先真实探针、通过后才落库」重注册路径 —— 连不上时旧配置原样保留（不像 DROP + CREATE
+     * 存在中间空窗），成功后 Master 的内存连接器即刻换代，Worker 在下次派发时按新定义热装
+     * （{@link MetaStore#installCatalog} 按定义签名幂等）。表单声明过的字段以提交值为准
+     * （留空 = 回到连接器默认值），其余存量属性（如 {@code is_private}）保留；
+     * 密码只进元数据库，不写日志、不回响应。</p>
+     */
+    private void updateCatalog(Context ctx) {
+        try {
+            String name = CatalogCreateSupport.requireName(ctx.pathParam("name"));
+            Catalog current = requireVisibleCatalog(ctx, name);
+            if (current == null) return;
+
+            Map body = json.readValue(ctx.body(), Map.class);
+            ConnectorFactory factory = connectorFactory(current.type());
+            CatalogCreateSupport.CatalogConnector connector =
+                    CatalogCreateSupport.describe(factory, MetaStore.connectorRegistry().origins().get(current.type()));
+            Map<String, String> updated = CatalogCreateSupport.effectiveValues(
+                    connector, asStringMap(body == null ? null : body.get("values")));
+            // 先跑工厂静态校验：缺必填项这类错误直接 400，不去连数据源
+            factory.validate(name, updated);
+            Map<String, String> merged = CatalogCreateSupport.mergeForUpdate(
+                    connector, current.properties(), updated);
+
+            String owner = metaStore.catalogOwner(name).orElse(null);
+            metaStore.registerConnector(new CatalogDef(name, current.type(), merged, owner));
+            log.info("[catalog] 更新 catalog name={} type={} viewer={}",
+                    name, current.type(), viewerOf(ctx));
+            ctx.json(Map.of("ok", true, "message", "Catalog '" + name + "' 已更新"));
+        } catch (IllegalArgumentException e) {
+            ctx.status(400).json(Map.of("error", e.getMessage()));
+        } catch (Exception e) {
+            log.warn("[catalog] 更新 catalog 失败: {}", Errors.describe(e));
+            ctx.status(400).json(Map.of("error", Errors.describe(e)));
+        }
+    }
+
+    /** 存在且对当前视角可见才返回定义；否则写 404（不区分「不存在」与「无权」，避免枚举）。 */
+    private Catalog requireVisibleCatalog(Context ctx, String name) {
+        Catalog def = metaStore.isCatalogVisibleTo(name, viewerOf(ctx))
+                ? metaStore.getRegisteredCatalog(name).orElse(null) : null;
+        if (def == null) {
+            ctx.status(404).json(Map.of("error", "Catalog '" + name + "' 不存在或无权访问"));
+        }
+        return def;
+    }
+
     /** 按类型取工厂；没有就给出「当前可用类型」清单。 */
     private static ConnectorFactory connectorFactory(String type) {
         return MetaStore.factoryFor(type).orElseThrow(() -> new IllegalArgumentException(
@@ -1374,12 +1476,120 @@ public final class DojaoUiApp {
                 return;
             }
             log.info("[AI] 单轮提问 user={} 提问: {}", who, oneLine(message, 300));
-            String reply = chat.chat(message);
+            // 注入本账号可见的长期记忆（全局 + 私有）；为空时退化为无系统提示词的单轮对话。
+            String reply = chat.chat(aiMemoryStore.promptBlock(who), message);
             log.info("[AI] 单轮回答 user={} 回答{}字", who, reply == null ? 0 : reply.length());
             ctx.json(Map.of("reply", reply == null ? "" : reply));
         } catch (Exception e) {
             ctx.status(500).json(Map.of("error", e.getMessage() == null ? e.toString() : e.getMessage()));
         }
+    }
+
+    // ==================== AI 记忆（用户级 + 全局级） ====================
+    // 文件存储在 system.ui.memory.dir（默认 ./data/ai-memory）：global.md 全员注入可见（仅管理员可写），
+    // <owner>.md 为账号私有；对话中检测到「纠正信号 + SQL 痕迹」时异步 LLM 复验后自动写入私有记忆。
+
+    /** GET /api/ai/memory —— 本人可见的记忆（全局在前、私有在后）；{@code ?scope=global} 仅管理员。 */
+    private void aiMemoryList(Context ctx) {
+        User user = ctx.attribute(ATTR_USER);
+        boolean admin = user == null || user.isAdmin();
+        String owner = user == null ? AiConfigStore.ADMIN_OWNER : user.username();
+        String scope = ctx.queryParam("scope");
+        List<MemoryEntry> entries;
+        if ("global".equalsIgnoreCase(scope)) {
+            if (!admin) {
+                ctx.status(403).json(Map.of("error", "仅管理员可查看全局记忆"));
+                return;
+            }
+            entries = aiMemoryStore.listGlobal();
+        } else {
+            entries = aiMemoryStore.list(owner);
+        }
+        ctx.json(entries.stream().map(DojaoUiApp::memoryJson).toList());
+    }
+
+    /** POST /api/ai/memory —— body {scope,title,wrong,right,reason}；scope=global 仅管理员可写。 */
+    private void aiMemoryAdd(Context ctx) {
+        User user = ctx.attribute(ATTR_USER);
+        boolean admin = user == null || user.isAdmin();
+        String owner = user == null ? AiConfigStore.ADMIN_OWNER : user.username();
+        try {
+            Map body = json.readValue(ctx.body(), Map.class);
+            if (body == null) {
+                ctx.status(400).json(Map.of("error", "请求体为空"));
+                return;
+            }
+            boolean global = "global".equalsIgnoreCase(str(body.get("scope")));
+            if (global && !admin) {
+                ctx.status(403).json(Map.of("error", "仅管理员可写全局记忆"));
+                return;
+            }
+            String title = str(body.get("title"));
+            String right = str(body.get("right"));
+            if (title == null || title.isBlank() || right == null || right.isBlank()) {
+                ctx.status(400).json(Map.of("error", "title 与 right（正确写法）不能为空"));
+                return;
+            }
+            MemoryEntry e = aiMemoryStore.add(owner, global ? "global" : "user",
+                    title, str(body.get("wrong")), right, str(body.get("reason")));
+            log.info("[AI] 记忆新增 scope={} owner={} 规则={}", e.scope(), owner, e.title());
+            ctx.json(memoryJson(e));
+        } catch (Exception e) {
+            ctx.status(400).json(Map.of("error", "bad request: " + e.getMessage()));
+        }
+    }
+
+    /** DELETE /api/ai/memory/{id} —— 本人私有条目可删；全局条目仅管理员可删。 */
+    private void aiMemoryDelete(Context ctx) {
+        User user = ctx.attribute(ATTR_USER);
+        boolean admin = user == null || user.isAdmin();
+        String owner = user == null ? AiConfigStore.ADMIN_OWNER : user.username();
+        String id = ctx.pathParam("id");
+        MemoryEntry found = null;
+        try {
+            for (MemoryEntry e : aiMemoryStore.list(owner)) {
+                if (e.id().equals(id)) {
+                    found = e;
+                    break;
+                }
+            }
+        } catch (RuntimeException e) {
+            ctx.status(500).json(Map.of("error", e.getMessage()));
+            return;
+        }
+        if (found == null) {
+            ctx.status(404).json(Map.of("error", "记忆不存在"));
+            return;
+        }
+        if ("global".equals(found.scope()) && !admin) {
+            ctx.status(403).json(Map.of("error", "仅管理员可删除全局记忆"));
+            return;
+        }
+        if (!aiMemoryStore.delete(owner, found.scope(), id)) {
+            ctx.status(404).json(Map.of("error", "记忆不存在"));
+            return;
+        }
+        log.info("[AI] 记忆删除 scope={} owner={} id={}", found.scope(), owner, id);
+        ctx.json(Map.of("ok", true));
+    }
+
+    /** GET /api/ai/memory/preview —— 当前账号注入系统提示词的记忆块（排查注入效果用）。 */
+    private void aiMemoryPreview(Context ctx) {
+        User user = ctx.attribute(ATTR_USER);
+        String owner = user == null ? AiConfigStore.ADMIN_OWNER : user.username();
+        ctx.json(Map.of("owner", owner, "block", aiMemoryStore.promptBlock(owner)));
+    }
+
+    private static Map<String, Object> memoryJson(MemoryEntry e) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", e.id());
+        m.put("scope", e.scope());
+        m.put("title", e.title());
+        m.put("wrong", e.wrong());
+        m.put("right", e.right());
+        m.put("reason", e.reason());
+        m.put("ts", e.ts());
+        return m;
     }
 
     /** 取字符串值（非串类型转 toString；null 原样返回）。 */
@@ -1394,6 +1604,44 @@ public final class DojaoUiApp {
         }
         String one = s.replaceAll("\\s+", " ").strip();
         return one.length() <= max ? one : one.substring(0, max) + "…（共 " + one.length() + " 字）";
+    }
+
+    /**
+     * 自动学习：用户纠正了 AI（且讨论的是 SQL）→ 异步让 LLM 复验该纠正，通过则写入用户级记忆。
+     * 三重闸门（SQL 痕迹 + 纠正信号 + LLM 复验），全程不阻塞流，任何失败只记日志。
+     */
+    private void maybeLearnFromCorrection(String owner, String userMessage, String reply, boolean suppressed) {
+        if (suppressed || !MemoryTriggers.looksLikeCorrection(userMessage)
+                || !MemoryTriggers.containsSql(userMessage)) {
+            return;
+        }
+        aiExecutor.submit(() -> {
+            try {
+                UserAiServices ai = aiServicesFor(owner);
+                if (ai.chat() == null) {
+                    return;
+                }
+                MemoryVerifyService verify = new MemoryVerifyService(ai.chat()::chat);
+                String exchange = "AI（被用户纠正的回答）：" + oneLine(reply, 800);
+                MemoryVerifyService.Rule rule = verify.verifyAndExtract(exchange, userMessage);
+                if (rule == null) {
+                    log.info("[AI] 自动学习复验未通过 user={}", owner);
+                    return;
+                }
+                MemoryEntry e = aiMemoryStore.add(owner, "user", rule.title(), rule.wrong(),
+                        rule.right(), rule.reason());
+                log.info("[AI] 自动记忆已存 user={} 规则={}", owner, e.title());
+            } catch (Exception e) {
+                log.warn("[AI] 自动记忆失败 user={}: {}", owner,
+                        e.getMessage() == null ? e.toString() : e.getMessage());
+            }
+        });
+    }
+
+    /** 手动「记住」的标题：压成单行、截断。 */
+    private static String manualTitle(String rule) {
+        String t = rule.replaceAll("\\s+", " ").strip();
+        return t.length() <= 60 ? t : t.substring(0, 60) + "…";
     }
 
     // ---------- ReAct 流式推理（NDJSON）----------
@@ -1478,10 +1726,30 @@ public final class DojaoUiApp {
         final JsonNode mentionsForStore = mentions.isEmpty() ? null : AiMentions.toJson(mentions);
         // 附件文本以统一的「参考文件」块拼进本轮提问（历史轮次走 buildHistory 的同一格式）。
         final String rawMessage = message == null ? "" : message;
+        // 显式「记住 …」：同步写入用户级记忆（不额外调 LLM），并在本轮提问里告知模型。
+        String rememberNote = "";
+        boolean manualRemembered = false;
+        String manualRule = MemoryTriggers.manualRemember(rawMessage);
+        if (manualRule != null && !manualRule.isBlank()) {
+            try {
+                MemoryEntry mem = aiMemoryStore.add(owner, "user", manualTitle(manualRule), "",
+                        manualRule, "用户手动记住");
+                rememberNote = "\n\n（系统备注：用户要求记住的规则已写入长期记忆「" + mem.title()
+                        + "」，回答时请遵循该规则。）";
+                manualRemembered = true;
+                log.info("[AI] 手动记忆已存 user={} 规则={}", owner, mem.title());
+            } catch (RuntimeException e) {
+                log.warn("[AI] 手动记忆失败 user={}: {}", owner, e.getMessage());
+            }
+        }
         final String modelMessage = (rawMessage.isBlank() ? "请根据下面的参考文件回答问题。" : rawMessage)
                 + mentionBlock
-                + FileParser.promptBlock(attachments);
+                + FileParser.promptBlock(attachments)
+                + rememberNote;
         final JsonNode attachmentsForStore = attachments.isEmpty() ? null : FileParser.toJson(attachments);
+        // 长期记忆块（全局 + 私有；含刚才手动写入的条目），拼进本轮系统提示词。
+        final String memoryBlock = aiMemoryStore.promptBlock(owner);
+        final boolean skipAutoLearn = manualRemembered;
 
         String viewer = viewerOf(ctx);
 
@@ -1576,6 +1844,7 @@ public final class DojaoUiApp {
                 log.info("[AI] 会话结束 user={} session={} 耗时={}ms 工具链={} 回答{}字",
                         owner, sessionId, ms,
                         ops.isEmpty() ? "(无)" : String.join(" -> ", ops), answer.length());
+                maybeLearnFromCorrection(owner, rawMessage, answer.toString(), skipAutoLearn);
                 enqueue(queue, Map.of("type", "done"));
                 enqueueRaw(queue, STREAM_END);
             }
@@ -1589,6 +1858,7 @@ public final class DojaoUiApp {
                 aiConfirmations.remove(sid);
                 log.warn("[AI] 会话出错 user={} session={}: {}", owner, sessionId,
                         t.getMessage() == null ? t.toString() : t.getMessage());
+                maybeLearnFromCorrection(owner, rawMessage, answer.toString(), skipAutoLearn);
                 enqueue(queue, Map.of("type", "error",
                         "message", t.getMessage() == null ? t.toString() : t.getMessage()));
                 enqueueRaw(queue, STREAM_END);
@@ -1647,7 +1917,7 @@ public final class DojaoUiApp {
             try {
                 // 附件文本拼在本轮提问后面一并交给模型（历史轮次的附件由 buildHistory 补齐）。
                 ai.agent().run(modelMessage, history, viewer, listener, confirm, chartSink, fileSink,
-                        skill, user.role());
+                        skill, user.role(), memoryBlock);
             } catch (Throwable t) {
                 // run() 内部已捕获异常走 onError；这里兜底（如线程池拒绝前的中断）。
                 progress.finish();

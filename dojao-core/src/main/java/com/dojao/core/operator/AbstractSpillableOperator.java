@@ -1038,7 +1038,17 @@ public abstract class AbstractSpillableOperator<S extends Slot>
         long t0 = System.currentTimeMillis();
         try {
             checkSpillCancelled();
-            sorted = slot.buildSortedSpillRoot();
+            try {
+                sorted = slot.buildSortedSpillRoot();
+            } catch (RuntimeException e) {
+                // 溢写拷贝撞硬上限：与算子链共用中央 OOM 诊断（叶子/父级/根 + 水位 + 预约全账，
+                // 同一 OOM 只打一次），并补充溢写现场（槽位 / 阈值 / memoryLimit）。
+                OomDiagnostics.logIfArrowOom("溢写拷贝 " + getStats().getOperatorId()
+                        + "（" + getStats().getOperatorType() + "，槽位 " + slotIdx + "，"
+                        + slot.rowCount() + " 行；单槽阈值 " + formatBytes(slotBytesThreshold)
+                        + "，算子 memoryLimit " + formatBytes(memoryLimit) + "）", e);
+                throw e;
+            }
             long t1 = System.currentTimeMillis();
             checkSpillCancelled();
             BatchWrite written = writeBatchToArrow(pa, sorted, pid);
@@ -1477,15 +1487,15 @@ public abstract class AbstractSpillableOperator<S extends Slot>
             case IntVector v -> v.setSafe(row, (int) toLongValue(val));
             case SmallIntVector v -> v.setSafe(row, (int) toLongValue(val));
             case TinyIntVector v -> v.setSafe(row, (int) toLongValue(val));
-            case Float8Vector v -> v.setSafe(row, toDoubleValue(val));
-            case Float4Vector v -> v.setSafe(row, (float) toDoubleValue(val));
+            case Float8Vector v -> v.setSafe(row, toDoubleValue(val, v));
+            case Float4Vector v -> v.setSafe(row, (float) toDoubleValue(val, v));
             case BitVector v -> v.setSafe(row, toBit(val));
             // ★ Arrow 15 的 DecimalVector.setSafe 要求 BigDecimal 的 scale 与向量声明严格相等
             //   （否则抛 UnsupportedOperationException）⇒ 写入前按向量 scale 归一。
             case DecimalVector v -> v.setSafe(row, toBigDecimal(val, v.getScale()));
             case VarCharVector v -> v.setSafe(row, toBytes(val));
             case VarBinaryVector v -> v.setSafe(row, toBytes(val));
-            case DateDayVector v -> v.setSafe(row, ((Number) val).intValue());
+            case DateDayVector v -> v.setSafe(row, toEpochDay(val, v));
             case DateMilliVector v -> v.setSafe(row, toEpochMilli(val));
             case TimeSecVector v -> v.setSafe(row, toSecondOfDay(val));
             case TimeMilliVector v -> v.setSafe(row, toMillisOfDay(val));
@@ -1565,9 +1575,52 @@ public abstract class AbstractSpillableOperator<S extends Slot>
         return Long.parseLong(val.toString().trim());
     }
 
-    private static double toDoubleValue(Object val) {
+    /**
+     * 非数值写入 DOUBLE 向量必须带列名响亮失败 —— 典型事故是同一聚合输入列在不同页/溢写文件间
+     * 类型漂移（全 NULL 页猜测 Float8、后续页实为字符串 "en"），旧实现裸 {@code Double.parseDouble}
+     * 抛出无上下文的 NumberFormatException，难以定位到列。
+     */
+    private static double toDoubleValue(Object val, FieldVector vec) {
         if (val instanceof Number n) return n.doubleValue();
-        return Double.parseDouble(val.toString().trim());
+        String s = val.toString().trim();
+        try {
+            return Double.parseDouble(s);
+        } catch (NumberFormatException e) {
+            throw new IllegalStateException("向 DOUBLE 向量 [" + vec.getName() + "] 写入非数值 \""
+                    + s + "\"：该列在不同输入页/溢写文件间类型不一致（字符串被按数值解析）。"
+                    + "请显式 CAST 该列统一类型后重试。", e);
+        }
+    }
+
+    /**
+     * 日期天数写入 DATE 向量：只接受 epoch 天数（Number / LocalDate / 天数字符串）。
+     * 超出 {@link InputTypeCanonicalizer#MAX_DATE_DAYS} 量级的值（毫秒/微秒时间戳被混入日期列）
+     * 必须响亮失败 —— 旧实现直接 {@code intValue()} 截断，输出 +2491436 这类非法年份且完全静默。
+     */
+    private static int toEpochDay(Object val, FieldVector vec) {
+        long days;
+        if (val instanceof java.time.LocalDate d) {
+            days = d.toEpochDay();
+        } else if (val instanceof LocalDateTime dt) {
+            days = dt.toLocalDate().toEpochDay();
+        } else if (val instanceof java.sql.Date d) {
+            days = d.toLocalDate().toEpochDay();
+        } else if (val instanceof Number n) {
+            days = n.longValue();
+        } else {
+            try {
+                days = Long.parseLong(val.toString().trim());
+            } catch (NumberFormatException e) {
+                throw new IllegalStateException("向 DATE 向量 [" + vec.getName() + "] 写入非日期值 \""
+                        + val + "\"：请显式 CAST 该列统一类型后重试。", e);
+            }
+        }
+        if (days > InputTypeCanonicalizer.MAX_DATE_DAYS || days < -InputTypeCanonicalizer.MAX_DATE_DAYS) {
+            throw new IllegalStateException("向 DATE 向量 [" + vec.getName() + "] 写入值 " + days
+                    + " 超出 DATE 天数合法范围（±" + InputTypeCanonicalizer.MAX_DATE_DAYS + " 天）："
+                    + "疑似毫秒/微秒时间值被混入日期列。请显式 CAST 该列统一类型后重试。");
+        }
+        return (int) days;
     }
 
     private static byte[] toBytes(Object val) {

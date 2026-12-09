@@ -145,6 +145,14 @@ public final class DemoInMemoryConnector implements DojaoConnector {
         return new TableStats(catalog, schema, table, -1, -1, List.of());
     }
 
+    /**
+     * <b>表级解压膨胀系数</b> —— 演示连接器的数据就在进程内（无压缩存储），
+     * 且不报体量（{@code TableStats} 全为未知），显式声明 1.0。
+     */
+    @Override public double joinSizeExpandRatio(String catalog, String schema, String table) {
+        return 1.0;
+    }
+
     @Override public List<ColumnStats> getColumnStats(String catalog, String schema, String table) {
         return List.of();
     }

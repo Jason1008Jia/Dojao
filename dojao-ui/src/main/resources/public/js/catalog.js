@@ -6,7 +6,9 @@
 // 懒加载：点开才拉下一级。展开到表级别后，点表把「列信息」逐行铺在表下面。
 // 表引用（catalog.schema.table）只通过**拖拽**落到 SQL 编辑器（点表不再回填）。
 // 右键节点 → 「刷新」：重拉该节点的下一级（服务端不推送元数据变更，新建的表靠这个刷出来）。
-// catalog 节点额外有「删除 Catalog」：二次确认后执行 DROP CATALOG（只注销元数据，不动数据源数据）。
+// catalog 节点额外有「编辑 Catalog」（预填当前配置，更新连接属性）与「删除 Catalog」
+// （二次确认后执行 DROP CATALOG，只注销元数据，不动数据源数据）。
+// 标题栏放大镜 → 搜索条：跨 catalog / schema / 表 / 字段实时过滤（见下文「Catalog 浏览搜索」）。
 
 var CATALOG_ARROW_OPEN = '\u2212';    // −（已展开）
 var CATALOG_ARROW_CLOSED = '+';       // +（可展开）
@@ -51,9 +53,316 @@ function loadCatalogTree() {
 function refreshCatalogTree() {
     var btn = document.getElementById('catalog-refresh-btn');
     if (btn) { btn.disabled = true; btn.classList.add('spinning'); }
+    // 搜索 / 补全共用一份整树缓存：树重拉后缓存一并失效，下次搜索按新元数据重建索引
+    if (typeof invalidateSqlMetadata === 'function') invalidateSqlMetadata();
     loadCatalogTree().then(function () {
         if (btn) { btn.disabled = false; btn.classList.remove('spinning'); }
+        // 搜索条开着：按新元数据重跑一遍当前关键字（隐藏目录树原样保留展开状态）
+        var row = document.getElementById('catalog-search-row');
+        if (row && !row.classList.contains('hidden')) runCatalogSearch();
     });
+}
+
+// ==================== Catalog 浏览搜索 ====================
+//
+// 标题栏放大镜 → 标题下方瞬间展开搜索条，输入关键字实时匹配 catalog / schema / 表 / 字段。
+// 数据来源与 SQL 补全同一份整树缓存（sql-autocomplete.js 的 sqlMetadataReady()）：
+// 首次搜索才触发预取，之后纯本地过滤，不再发请求。
+// 结果行的交互与目录树节点一致：点击 / 拖拽把引用插进 SQL 编辑器
+// （目录 = name，schema = c.s，表 = c.s.t，字段 = 列名）。
+// 搜索期间结果列表顶替目录树显示；收起搜索后原树（含展开状态）原样回来。
+
+/** 结果条数上限：再多也没人翻，超过时给出「请缩小关键字」提示。 */
+var CATALOG_SEARCH_MAX = 120;
+
+/** 搜索结果排序用的级别次序：目录 → 模式 → 表 → 字段。 */
+var CATALOG_SEARCH_KIND_ORDER = { catalog: 0, schema: 1, table: 2, column: 3 };
+
+var catSearchBound = false;      // 输入 / 清除按钮是否已绑
+var catSearchIndex = null;       // 扁平检索索引（按需构建，元数据换了重建）
+var catSearchIndexMeta = null;   // 索引对应的元数据对象（身份比较）
+var catSearchTimer = null;       // 输入防抖定时器
+var catSearchItems = [];         // 当前渲染出的结果条目（与 DOM 行一一对应）
+var catSearchActive = -1;        // 键盘高亮行下标（-1 = 无）
+
+/** 绑定搜索条的输入事件（首页初始化调一次）。 */
+function bindCatalogSearch() {
+    var input = document.getElementById('catalog-search-input');
+    var clear = document.getElementById('catalog-search-clear');
+    if (!input || catSearchBound) return;
+    catSearchBound = true;
+    input.addEventListener('input', function () {
+        if (catSearchTimer) clearTimeout(catSearchTimer);
+        catSearchTimer = setTimeout(function () {
+            catSearchTimer = null;
+            runCatalogSearch();
+        }, 120);
+    });
+    input.addEventListener('keydown', onCatalogSearchKeydown);
+    if (clear) {
+        clear.onclick = function () {
+            input.value = '';
+            runCatalogSearch();
+            input.focus();
+        };
+    }
+}
+
+/**
+ * 展开 / 收起搜索条（放大镜按钮的切换行为）。
+ *
+ * @param {boolean=} force true = 展开，false = 收起；缺省切换
+ */
+function toggleCatalogSearch(force) {
+    var row = document.getElementById('catalog-search-row');
+    var btn = document.getElementById('catalog-search-btn');
+    var input = document.getElementById('catalog-search-input');
+    if (!row || !btn || !input) return;
+    var open = (typeof force === 'boolean') ? force : row.classList.contains('hidden');
+    if (!open) { closeCatalogSearch(); return; }
+    row.classList.remove('hidden');
+    btn.setAttribute('aria-expanded', 'true');
+    // 上次的关键字还在就选中它，直接输入即替换；没有就等用户敲
+    input.focus();
+    if (input.value) input.select();
+    runCatalogSearch();
+}
+
+/** 收起搜索条：隐藏结果、恢复目录树（树 DOM 未动过，展开状态原样）。 */
+function closeCatalogSearch() {
+    var row = document.getElementById('catalog-search-row');
+    var btn = document.getElementById('catalog-search-btn');
+    if (catSearchTimer) { clearTimeout(catSearchTimer); catSearchTimer = null; }
+    if (row) row.classList.add('hidden');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+    syncCatalogSearchPanels(false);
+}
+
+/** 结果区与目录树二选一：showResults=true 时结果顶替树。 */
+function syncCatalogSearchPanels(showResults) {
+    var tree = document.getElementById('catalog-tree');
+    var results = document.getElementById('catalog-search-results');
+    if (tree) tree.classList.toggle('hidden', !!showResults);
+    if (results) results.classList.toggle('hidden', !showResults);
+}
+
+/** 搜索条是否开着且关键字仍是最新的那个（异步返回时丢弃过期结果）。 */
+function catalogSearchStillCurrent(q) {
+    var row = document.getElementById('catalog-search-row');
+    var input = document.getElementById('catalog-search-input');
+    return !!row && !row.classList.contains('hidden') && !!input
+        && (input.value || '').trim() === q;
+}
+
+/** 按当前输入跑一次搜索：空关键字 = 回到目录树；否则等元数据就绪后本地过滤渲染。 */
+function runCatalogSearch() {
+    var input = document.getElementById('catalog-search-input');
+    var results = document.getElementById('catalog-search-results');
+    var row = document.getElementById('catalog-search-row');
+    if (!input || !results) return;
+    // 搜索条已收起（防抖计时器在关闭后才烧完的情形）：结果区不得顶掉目录树
+    if (!row || row.classList.contains('hidden')) { syncCatalogSearchPanels(false); return; }
+    var q = (input.value || '').trim();
+    catSearchItems = [];
+    catSearchActive = -1;
+    if (!q) {
+        syncCatalogSearchPanels(false);
+        return;
+    }
+    syncCatalogSearchPanels(true);
+    results.innerHTML = '<div class="catalog-search-hint">正在加载元数据…</div>';
+    sqlMetadataReady().then(function (meta) {
+        if (!catalogSearchStillCurrent(q)) return;
+        renderCatalogSearchResults(meta, q);
+    }).catch(function (err) {
+        if (!catalogSearchStillCurrent(q)) return;
+        results.innerHTML = '<div class="catalog-search-hint error">元数据加载失败：'
+            + esc(oneLine(err && err.message ? err.message : err, 100))
+            + '（点标题栏的刷新按钮重试）</div>';
+    });
+}
+
+/**
+ * 元数据 → 扁平检索索引（同一次元数据只建一次）。
+ * 每条: {kind, label, full, ref, parent, type, ll, lf}（ll / lf 为预转小写的匹配字段）。
+ */
+function buildCatalogSearchIndex(meta) {
+    if (catSearchIndex && catSearchIndexMeta === meta) return catSearchIndex;
+    var out = [];
+    function add(kind, label, full, ref, parent, type) {
+        out.push({
+            kind: kind, label: label, full: full, ref: ref,
+            parent: parent || '', type: type || '',
+            ll: String(label).toLowerCase(), lf: String(full).toLowerCase()
+        });
+    }
+    (meta.catalogs || []).forEach(function (c) {
+        add('catalog', c, c, c, '', '');
+    });
+    Object.keys(meta.schemas || {}).forEach(function (c) {
+        (meta.schemas[c] || []).forEach(function (s) {
+            add('schema', s, c + '.' + s, c + '.' + s, c, '');
+        });
+    });
+    Object.keys(meta.tables || {}).forEach(function (key) {
+        var parts = key.split(AC_SEP);
+        if (parts.length < 2) return;
+        (meta.tables[key] || []).forEach(function (t) {
+            var full = parts[0] + '.' + parts[1] + '.' + t;
+            add('table', t, full, full, parts[0] + '.' + parts[1], '');
+        });
+    });
+    Object.keys(meta.columns || {}).forEach(function (key) {
+        var parts = key.split(AC_SEP);
+        if (parts.length < 3) return;
+        var tableFull = parts[0] + '.' + parts[1] + '.' + parts[2];
+        (meta.columns[key] || []).forEach(function (col) {
+            if (!col || !col.name) return;
+            add('column', col.name, tableFull + '.' + col.name, col.name,
+                tableFull, col.dataType || '');
+        });
+    });
+    catSearchIndex = out;
+    catSearchIndexMeta = meta;
+    return out;
+}
+
+/**
+ * 过滤 + 排序：名称精确 > 名称前缀 > 名称包含 > 全路径包含；
+ * 同级按「目录 → 模式 → 表 → 字段」再按路径字母序。
+ *
+ * @return {Array<{e:Object, rank:number}>} 未截断的全部命中
+ */
+function catalogSearchMatches(index, q) {
+    var ql = q.toLowerCase();
+    var hits = [];
+    for (var i = 0; i < index.length; i++) {
+        var e = index[i];
+        var rank;
+        if (e.ll === ql) rank = 0;
+        else if (e.ll.indexOf(ql) === 0) rank = 1;
+        else if (e.ll.indexOf(ql) >= 0) rank = 2;
+        else if (e.lf.indexOf(ql) >= 0) rank = 3;
+        else continue;
+        hits.push({ e: e, rank: rank });
+    }
+    hits.sort(function (a, b) {
+        if (a.rank !== b.rank) return a.rank - b.rank;
+        var ka = CATALOG_SEARCH_KIND_ORDER[a.e.kind] == null ? 9 : CATALOG_SEARCH_KIND_ORDER[a.e.kind];
+        var kb = CATALOG_SEARCH_KIND_ORDER[b.e.kind] == null ? 9 : CATALOG_SEARCH_KIND_ORDER[b.e.kind];
+        if (ka !== kb) return ka - kb;
+        return a.e.lf < b.e.lf ? -1 : a.e.lf > b.e.lf ? 1 : 0;
+    });
+    return hits;
+}
+
+/** 渲染命中列表（最多 CATALOG_SEARCH_MAX 条 + 截断提示）。 */
+function renderCatalogSearchResults(meta, q) {
+    var results = document.getElementById('catalog-search-results');
+    if (!results) return;
+    var hits = catalogSearchMatches(buildCatalogSearchIndex(meta), q);
+    catSearchItems = [];
+    catSearchActive = -1;
+    results.innerHTML = '';
+    if (!hits.length) {
+        results.innerHTML = '<div class="catalog-search-hint">没有匹配项</div>';
+        return;
+    }
+    hits.slice(0, CATALOG_SEARCH_MAX).forEach(function (h) {
+        results.appendChild(buildCatalogSearchRow(h.e));
+    });
+    if (hits.length > CATALOG_SEARCH_MAX) {
+        var more = document.createElement('div');
+        more.className = 'catalog-search-hint';
+        more.textContent = '仅显示前 ' + CATALOG_SEARCH_MAX
+            + ' 条（共 ' + hits.length + ' 条），请小范围关键字';
+        results.appendChild(more);
+    }
+}
+
+/** 结果行：级别徽标 + 名称 +（字段类型），下方一行父路径。点击 / 拖拽 = 插入编辑器。 */
+function buildCatalogSearchRow(e) {
+    var row = document.createElement('div');
+    row.className = 'catalog-search-item';
+    row.title = e.full + '（点击插入到编辑器，也可拖拽）';
+
+    var head = document.createElement('div');
+    head.className = 'csi-head';
+    var kind = document.createElement('span');
+    kind.className = 'csi-kind';
+    kind.textContent = catalogSearchKindLabel(e.kind);
+    head.appendChild(kind);
+    var label = document.createElement('span');
+    label.className = 'csi-label';
+    label.textContent = e.label;
+    head.appendChild(label);
+    if (e.type) {
+        var type = document.createElement('span');
+        type.className = 'csi-type';
+        type.textContent = e.type;
+        head.appendChild(type);
+    }
+    row.appendChild(head);
+
+    if (e.parent) {
+        var path = document.createElement('div');
+        path.className = 'csi-path';
+        path.textContent = e.parent;
+        row.appendChild(path);
+    }
+
+    row.onclick = function () {
+        var input = document.getElementById('query-input');
+        if (input) insertRefAtCaret(input, e.ref);
+    };
+    bindTreeDrag(row, e.ref, e.ref);
+
+    catSearchItems.push(e);
+    return row;
+}
+
+function catalogSearchKindLabel(kind) {
+    if (kind === 'catalog') return '目录';
+    if (kind === 'schema') return '模式';
+    if (kind === 'table') return '表';
+    if (kind === 'column') return '字段';
+    return kind;
+}
+
+/** 搜索框键盘操作：↑/↓ 选、Enter 插入高亮项（无高亮则第一条）、Esc 清关键字 / 收起。 */
+function onCatalogSearchKeydown(e) {
+    var input = e.target;
+    if (e.key === 'Escape') {
+        e.preventDefault();
+        if (input.value) {
+            input.value = '';
+            runCatalogSearch();
+        } else {
+            closeCatalogSearch();
+        }
+        return;
+    }
+    var rows = document.querySelectorAll('#catalog-search-results .catalog-search-item');
+    if (!rows.length) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        var delta = e.key === 'ArrowDown' ? 1 : -1;
+        catSearchActive = catSearchActive < 0
+            ? (delta > 0 ? 0 : rows.length - 1)
+            : (catSearchActive + delta + rows.length) % rows.length;
+        for (var i = 0; i < rows.length; i++) {
+            rows[i].classList.toggle('active', i === catSearchActive);
+        }
+        if (rows[catSearchActive].scrollIntoView) {
+            try { rows[catSearchActive].scrollIntoView({ block: 'nearest' }); } catch (err) { /* 老浏览器忽略 */ }
+        }
+    } else if (e.key === 'Enter') {
+        e.preventDefault();
+        var it = catSearchItems[catSearchActive >= 0 ? catSearchActive : 0];
+        if (!it) return;
+        var editor = document.getElementById('query-input');
+        if (editor) insertRefAtCaret(editor, it.ref);
+    }
 }
 
 /**
@@ -443,9 +752,13 @@ function buildTreeNode(label, level, path, meta) {
         e.preventDefault();      // 屏蔽浏览器原生菜单
         e.stopPropagation();
         var items = [{ label: menuLabel, onClick: loadChildren }];
-        // catalog 节点额外提供删除；schema / table 只刷新
+        // catalog 节点额外提供编辑 / 删除；schema / table 只刷新
         if (level === 'catalog') {
             items.push({ sep: true });
+            items.push({
+                label: '编辑 Catalog',
+                onClick: function () { openCatalogEditDialog(path[0]); }
+            });
             items.push({
                 label: '删除 Catalog',
                 danger: true,

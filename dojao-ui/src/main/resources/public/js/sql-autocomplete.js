@@ -49,6 +49,8 @@ var acMeta = null;            // { catalogs, schemas{cat:[s]}, tables{cat|s:[t]}
 var acTableIndex = null;
 var acMetaLoading = false;
 var acMetaFailed = false;
+/** 整树预取中的共享 Promise（补全与 catalog 搜索同时触发时只拉一次）。 */
+var acMetaPromise = null;
 
 // ---------------- 初始化 ----------------
 
@@ -633,21 +635,41 @@ function acCaretPixelFromOverlay(input, pos) {
 // ---------------- 元数据预取 ----------------
 
 function acEnsureMetadata() {
-    if (acMeta || acMetaLoading || acMetaFailed) return;
+    // 失败也吞掉（补全等就绪后补弹；失败则本次会话不再尝试，直到 invalidateSqlMetadata）
+    sqlMetadataReady().catch(function () { });
+}
+
+/**
+ * 等整树元数据就绪（首次调用触发预取，之后返回缓存）。
+ *
+ * <p>补全与 catalog 浏览搜索共用同一份缓存：同时触发时共享同一个预取 Promise，
+ * 不会重复拉全量元数据。</p>
+ *
+ * @return {Promise<Object>} resolve 为 acMeta；加载失败时 reject（缓存失效后重试）
+ */
+function sqlMetadataReady() {
+    if (acMeta) return Promise.resolve(acMeta);
+    if (acMetaPromise) return acMetaPromise;
+    if (acMetaFailed) return Promise.reject(new Error('元数据加载失败'));
     acMetaLoading = true;
-    acFetchAll().then(function (meta) {
+    acMetaPromise = acFetchAll().then(function (meta) {
         acMeta = meta;
         acTableIndex = acBuildTableIndex(meta);
         acMetaLoading = false;
+        acMetaPromise = null;
         // 弹窗在等元数据 → 就绪后原地补弹一次
         if (acPending) {
             acPending = false;
             acMaybeShow(document.getElementById('query-input'), true);
         }
-    }).catch(function () {
+        return meta;
+    }).catch(function (err) {
         acMetaLoading = false;
+        acMetaPromise = null;
         acMetaFailed = true;
+        throw err;
     });
+    return acMetaPromise;
 }
 
 /** 元数据 → 扁平表索引：{cat, schema, name, full}。只在加载/失效时算一次。 */
@@ -710,10 +732,11 @@ function acFetchAll() {
     });
 }
 
-/** 目录树刷新后清空缓存，下次触发重新预取（供 catalog.js 的刷新按钮调用，可选）。 */
+/** 目录树刷新后清空缓存，下次触发重新预取（catalog.js 的刷新按钮调用）。 */
 function invalidateSqlMetadata() {
     acMeta = null;
     acTableIndex = null;
     acMetaFailed = false;
     acMetaLoading = false;
+    acMetaPromise = null;
 }

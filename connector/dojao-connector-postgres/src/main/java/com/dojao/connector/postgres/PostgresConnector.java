@@ -518,6 +518,27 @@ public class PostgresConnector implements DojaoConnector {
             raw[0], raw[1], f -> explainRows(schema, table, f), SIZE_SAMPLE_ROWS).byteSize();
     }
 
+    /**
+     * <b>表级解压膨胀系数</b> —— PostgreSQL 的 {@code pg_class.relpages × 8192} 是<b>堆页分配</b>
+     * 字节：普通行接近解压后行宽，但大 varlena 列会经 <b>TOAST 压缩</b>后落盘，
+     * 内存里的 Arrow 列存是解压后的值。这里用「元数据行数 × 采样 Arrow 平均行长 / 元数据字节」
+     * 实测（60s 缓存），比值 ≤ 1 时按 1.0，绝不下调体量。
+     *
+     * <p>该系数只影响 join 算法选型；估高最多多走一次可溢写的排序归并，估低才会运行期撞
+     * {@code build side too large}。</p>
+     */
+    @Override
+    public double joinSizeExpandRatio(String catalog, String schema, String table) {
+        return JdbcSizeEstimator.expandRatio(expandCacheKey(catalog, schema, table),
+                this, catalog, schema, table, () -> fetchRawStats(schema, table), SIZE_SAMPLE_ROWS);
+    }
+
+    /** 膨胀系数缓存的进程内唯一键（同一 URL 下不同连接器实例共享）。 */
+    private String expandCacheKey(String catalog, String schema, String table) {
+        return getClass().getName() + '\u0001' + jdbcUrl + '\u0001' + catalog
+                + '\u0001' + schema + '\u0001' + table;
+    }
+
     @Override
     public List<ColumnStats> getColumnStats(String catalog, String schema, String table) {
         if (!catalogExists(catalog)) return List.of();

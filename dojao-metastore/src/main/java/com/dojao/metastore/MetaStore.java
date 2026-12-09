@@ -470,6 +470,11 @@ public class MetaStore implements DojaoMetaService {
                 storage.getCatalogProperties(catalogName));
     }
 
+    /** catalog 的归属创建者（Web 控制台用户名）；CLI / JDBC 创建或无归属返回空。 */
+    public Optional<String> catalogOwner(String catalogName) {
+        return storage.getCatalogOwner(catalogName);
+    }
+
     /** 可见性统一判据：非私有恒可见；私有仅创建者（或 {@code viewer==null} 的全见视角）可见。 */
     public static boolean visibleTo(String viewer, String owner, Map<String, String> properties) {
         if (viewer == null) {
@@ -604,6 +609,14 @@ public class MetaStore implements DojaoMetaService {
     @Override
     public boolean isCatalogRegistered(String catalog) {
         return findConnector(catalog) != null || canonicalCatalogName(catalog) != null;
+    }
+
+    /**
+     * 解析 catalog 在存储里的规范名（catalog 名大小写不敏感，schema/table 保持精确）。
+     * 不存在或仅大小写不同的多个候选（歧义不猜）→ 空。
+     */
+    public Optional<String> canonicalRegisteredCatalog(String catalog) {
+        return Optional.ofNullable(canonicalCatalogName(catalog));
     }
 
     /**

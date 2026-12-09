@@ -4,6 +4,7 @@ import com.dojao.spi.bean.*;
 import com.dojao.spi.util.DojaoTypeMapper;
 import com.dojao.spi.util.VarcharMapping;
 import com.dojao.common.data.Page;
+import com.dojao.common.util.PartitionPruner;
 import org.apache.arrow.vector.types.pojo.Field;
 
 import java.util.ArrayList;
@@ -137,6 +138,41 @@ public interface DojaoConnector extends DataSourceMetaService {
         // char / varchar / text / blob / enum / set / 未知 → STRING
         return DojaoType.STRING;
     }
+
+    // ==================== 体积估算 ====================
+
+    /**
+     * <b>表级解压膨胀系数</b>（体积估算口径，亦称 {@code jdbc_size_estimator}）——
+     * {@link DataSourceMetaService#getTableStats} 报出的 {@code byteSize} 换算到
+     * 「join build 侧驻留内存」时的乘数。
+     *
+     * <p><b>为什么必须显式实现。</b>{@code byteSize} 是<b>物理存储量</b>（列存 / ZIP / ORC / Parquet
+     * 报的是<b>压缩后</b>字节），而 join build 侧在内存里是<b>解压后</b>的 Arrow 列式向量，两者
+     * 不是一个量。压缩比高的数据源（ClickHouse / Doris / Hive / Excel 常达 2~8 倍）若不换算，
+     * 引擎会按「压缩后」的小体积把大表误判成中表，规划期选不可溢写的 {@code HASH}，
+     * 运行期直接撞 {@code HashJoin build side too large}。</p>
+     *
+     * <p><b>这是硬契约</b>：本方法在 {@code DojaoConnector} 上是<b>抽象方法</b>（没有默认实现），
+     * 所有连接器必须在编译期实现。标准实现口径：</p>
+     * <ul>
+     *   <li><b>列存 / 压缩引擎</b>（ClickHouse / Doris / Hive）：按元数据或
+     *       {@code JdbcSizeEstimator.expandRatio} 实测；</li>
+     *   <li><b>行存 JDBC</b>（MySQL / TiDB / PostgreSQL / Oracle / SQL Server）：用
+     *       「元数据行数 × 采样 Arrow 平均行长 / 元数据字节」实测，覆盖页压缩 / TOAST 等行格式差异；</li>
+     *   <li><b>ZIP 容器</b>（Excel）：按 ZIP 未压缩条目字节和 / 文件长度；</li>
+     *   <li><b>内存 / 纯文本</b>：显式返回 {@code 1.0}。</li>
+     * </ul>
+     *
+     * <p>该系数<b>只影响 join 算法选型</b>（见 {@code com.dojao.core.resource.JoinDecider}），
+     * 不影响正确性：估高了最多多走一次可溢写的排序归并，估低了才可能撞内存。
+     * 返回值必须 {@code ≥ 1.0}；实现不得下调体量。</p>
+     *
+     * @param catalog catalog 名
+     * @param schema  schema 名
+     * @param table   表名
+     * @return ≥ 1.0 的乘数；无压缩特性的数据源返回 1.0
+     */
+    double joinSizeExpandRatio(String catalog, String schema, String table);
 
     // ==================== Data read ====================
 
@@ -495,26 +531,54 @@ public interface DojaoConnector extends DataSourceMetaService {
      * <p><b>契约：分片必须恰好覆盖 [min, max]。</b>{@code max - min + 1} 在 long 上溢出时
      * （跨度 &gt; 2^63）直接返回空列表，由调用方退化为单切片整表扫描 —— 继续切分会得到
      * 只覆盖 min 附近极小一段的分片，其余行<b>静默漏读</b>。</p>
+     *
+     * <p><b>★谓词收窄</b>：原请求带 {@code key} 上的等值 / IN / 范围谓词时（如
+     * {@code WHERE id BETWEEN 1000 AND 2000}），先用 {@link PartitionPruner#numericRange} 推断出
+     * 可能命中的取值区间，只在它与 [min, max] 的交集内切分 —— 域外的大段不再扫描。推断口径
+     * 只放不缩（区间是命中行的超集），裁错就是静默丢数据；推断不出的谓词（{@code !=} / 函数 /
+     * 列对列…）一律不收窄。谓词自相矛盾（交集为空）时返回<b>一个必然 0 行的分片</b> ——
+     * 不能返回空列表，那表示「无法分区」、调用方会退化为整表扫描。</p>
      */
     static List<ReadRequest> splitRangePartitions(ReadRequest request, String key,
                                                   long min, long max, int parallelism) {
-        long span = max - min + 1;
+        long lo = min;
+        long hi = max;
+        String filter = request.filterExpression().orElse(null);
+        Optional<long[]> narrowed = PartitionPruner.numericRange(filter, key);
+        if (narrowed.isPresent()) {
+            long[] r = narrowed.get();
+            if (r[0] > r[1]) {
+                return List.of(emptyRangePartition(request, key, filter));
+            }
+            lo = Math.max(min, r[0]);
+            hi = Math.min(max, r[1]);
+            if (lo > hi) {
+                return List.of(emptyRangePartition(request, key, filter));
+            }
+        }
+        long span = hi - lo + 1;
         if (span <= 0) return List.of();   // 溢出：无法保证覆盖，放弃切分
         long step = span / parallelism + (span % parallelism == 0 ? 0 : 1);
         if (step <= 0) step = 1;
         List<ReadRequest> parts = new ArrayList<>();
         for (int i = 0; i < parallelism; i++) {
-            long start = min + (long) i * step;
-            long end = (i == parallelism - 1) ? max : (min + (long) (i + 1) * step - 1);
-            if (start > max) break;
+            long start = lo + (long) i * step;
+            long end = (i == parallelism - 1) ? hi : (lo + (long) (i + 1) * step - 1);
+            if (start > hi) break;
             String rangeFilter = key + " >= " + start + " AND " + key + " <= " + end;
-            String merged = request.filterExpression()
-                    .map(f -> "(" + f + ") AND (" + rangeFilter + ")")
-                    .orElse(rangeFilter);
+            String merged = filter == null ? rangeFilter : "(" + filter + ") AND (" + rangeFilter + ")";
             parts.add(new ReadRequest(request.catalog(), request.schema(), request.table(),
                     request.columns(), Optional.of(merged), request.offset(), request.limit()));
         }
         return parts;
+    }
+
+    /** 谓词与取值域矛盾的单个分片：{@code key >= 1 AND key <= 0} 恒假，数据源直接返回 0 行。 */
+    private static ReadRequest emptyRangePartition(ReadRequest request, String key, String filter) {
+        String rangeFilter = key + " >= 1 AND " + key + " <= 0";
+        String merged = filter == null ? rangeFilter : "(" + filter + ") AND (" + rangeFilter + ")";
+        return new ReadRequest(request.catalog(), request.schema(), request.table(),
+                request.columns(), Optional.of(merged), request.offset(), request.limit());
     }
 
     // ==================== 切片扫描（Split / ScanReader） ====================

@@ -2954,7 +2954,10 @@ public final class Planner {
         if (!rel.columns().isEmpty()) scan.setColumns(rel.columns());
         // 基表谓词（rel.filter）与单表 WHERE（extraPredicate）一并处理：
         //   连接器兑现下推契约（supportsPredicatePushdown）→ 列谓词交给数据源执行，引擎侧不再重复过滤；
-        //   连接器不兑现 → 不下推，改由引擎在本节点（与数据同进程）包 Filter 执行，结果同样正确。
+        //   连接器不兑现 → 过滤改由引擎在本节点（与数据同进程）包 Filter 求值，结果同样正确；
+        //     但谓词同样写进扫描请求 —— 连接器可据此做「不求值过滤」的定位类优化（Hive 按
+        //     filterExpression 做分区裁剪 / 文件清单定位）。漏写会让本机扫描（含 A 方案物化体的
+        //     派生体扫描）恒为「谓词: (无)」→ 分区裁剪整体失效（实测 1830 个文件全列举）。
         // 标量函数谓词（数据库不认识 Dojao 注册函数如 cosine_similarity）永远只能本地过滤。
         List<String> localParts = new ArrayList<>(2);
         // 谓词文本按物理列名归一化大小写（分析层已 CI 解析）：连接器下推（ClickHouse 列名区分大小写）
@@ -2967,7 +2970,18 @@ public final class Planner {
                 ? null
                 : canonicalizeOrRaw(extraPredicate.get(), rel.columns());
         if (pushdownCapable(conns.get(0))) {
-            if (relFilterText != null) scan.pushdown(relFilterText);
+            // 基表过滤与单表 WHERE 同一口径：按连接器能力拆「数据源能求值 / 只认引擎求值」两部分。
+            // 整体直推会把引擎注册函数（如 to_date / is_high）原样塞进数据源 SQL → 报错或静默错行；
+            // 与 Worker 侧 openWithEngineFilter 的拆解规则保持一致。
+            if (relFilterText != null) {
+                ScanPredicate sp = splitScanPredicate(relFilterText, conns.get(0));
+                if (sp.pushdown() != null) {
+                    scan.pushdown(sp.pushdown());
+                }
+                if (sp.residual() != null) {
+                    localParts.add(sp.residual());
+                }
+            }
             if (extraText != null) {
                 ScanPredicate sp = splitScanPredicate(extraText, conns.get(0));
                 if (sp.pushdown() != null) {
@@ -2980,6 +2994,10 @@ public final class Planner {
         } else {
             if (relFilterText != null) localParts.add(relFilterText);
             if (extraText != null) localParts.add(extraText);
+            // 不兑现下推 ≠ 没收到谓词：过滤仍由本侧 Filter 求值，但扫描请求必须带上完整谓词，
+            // 让连接器能做不依赖执行过滤的定位类优化（Hive 分区裁剪只读 filterExpression）。
+            if (relFilterText != null) scan.pushdown(relFilterText);
+            if (extraText != null) scan.pushdown(extraText);
         }
         String residualFilter = localParts.isEmpty() ? null : String.join(" AND ", localParts);
         // 估算行数（EXPLAIN 用）：连接器元数据 rowCount × 谓词过滤比例；探不到 → UNKNOWN（不显示）
@@ -3639,14 +3657,33 @@ public final class Planner {
         leftDeclared = joinDeclaredOutput(leftDeclared, left, right, first,
                 relByAlias.get(normalize(first.rightAlias())));
 
+        // 左深链已进入左侧页的关系（顺序 + 声明列）：后续 ON 的限定左键据此定位同名重复列。
+        List<String> leftAliases = new ArrayList<>();
+        List<List<String>> leftBlocks = new ArrayList<>();
+        leftAliases.add(normalize(first.leftAlias()));
+        leftBlocks.add(new ArrayList<>(left.outputColumns()));
+        leftAliases.add(normalize(first.rightAlias()));
+        leftBlocks.add(new ArrayList<>(right.outputColumns()));
+
         for (int i = 1; i < joins.size(); i++) {
             LogicalPlan.JoinInfo ji = joins.get(i);
             PhysicalNode r = scans.get(normalize(ji.rightAlias()));
             if (r == null) throw unsupported("JOIN 右表无法定位: " + ji.rightAlias());
+            // 同名重复列的限定左键（如 14 表 LEFT JOIN 里的 p1.product_id）：先在本层左侧页上物化
+            // 唯一副本并把 ON 改写为副本名 —— 否则裸名首个匹配会静默绑到最早那张表的列。
+            JoinKeyAliasRewrite rewrite = planJoinKeyAliases(ji, current.outputColumns(),
+                    leftAliases, leftBlocks, normalizedColumnSet(current.outputColumns()));
+            if (rewrite != null) {
+                current = wrapJoinAliases(current, rewrite.aliases());
+                leftDeclared = appendAliasFields(leftDeclared, rewrite.aliases());
+                ji = rewrite.join();
+            }
             LogicalPlan.ResolvedRelation jr = relByAlias.get(normalize(ji.rightAlias()));
             PhysicalNode prev = current;
             current = buildJoin(current, r, ji, jr, leftDeclared);
             leftDeclared = joinDeclaredOutput(leftDeclared, prev, r, ji, jr);
+            leftAliases.add(normalize(ji.rightAlias()));
+            leftBlocks.add(new ArrayList<>(r.outputColumns()));
         }
         // 按原始 FROM 顺序套上行展开（内连接下展开位置不影响结果；表达式可引用已 join 的列）
         if (hasUnnest) {
@@ -5219,8 +5256,14 @@ public final class Planner {
                     needed.add(canonical);
                 }
                 if (containsIgnoreCase(outputColumns, outName)) {
-                    // 派生输出重名（如 `x AS y` 与裸列 y 并存）→ 回退单机
-                    return rejectProjection(derivedRel, "派生输出重名: " + outName);
+                    // 派生输出重名（如 `x AS y` 与裸列 y 并存）：按名绑定有歧义（可能取错列 /
+                    // 执行期「同名列表源列出现 2 次」），不是可安全回退的形态 —— 响亮失败。
+                    // 语义分析已作主闸（含裸列撞星号），此处兜底防御旧版分析器放行的形态。
+                    String relName = derivedRel.table() == null || derivedRel.table().isBlank()
+                            ? "subquery" : derivedRel.table();
+                    throw new IllegalStateException("派生表/CTE 的输出列名重复: \"" + outName
+                            + "\"（" + relName + "）—— 外层按列名绑定只能命中其中一个。"
+                            + "请删除重复的列或改用别名，如 " + outName + "_2");
                 }
                 if (renamed) {
                     // 裸列改名：表达式投影器只追加不改名 ⇒ 把 `src AS dst` 落成「追加 dst = src」。
@@ -6472,6 +6515,11 @@ public final class Planner {
                 ? Math.max(1L, runningLeftBytes / runningLeftRows) : JoinCardinality.UNKNOWN;
 
         List<String> accumCols = firstLeftCols;
+        // 左深链已进入左侧页的关系（顺序 + 声明列）：后续 ON 的限定左键据此定位同名重复列。
+        List<String> leftAliases = new ArrayList<>();
+        List<List<String>> leftBlocks = new ArrayList<>();
+        leftAliases.add(normalize(alias(firstLeft)));
+        leftBlocks.add(new ArrayList<>(firstLeftCols));
         List<StageScheduler.JoinLink> links = new ArrayList<>();
         List<String> firstLeftKeys = List.of();
         // 末层输出行数估算（EXPLAIN 用）—— 逐层推进，末层结果即整条链的输出基数
@@ -6511,6 +6559,18 @@ public final class Planner {
                     // 全局聚合派生表（恒 1 行）只支持 CROSS 的「单值广播」形态：等值 join 的派生流水线
                     // 按<b>分组键</b>哈希分区，无分组键无从表达 ⇒ 回退单机（行为不变，本地完整支持）。
                     return null;
+                }
+                // 同名重复列的限定左键（14 表 LEFT JOIN 的 p1.product_id 等）：副本挂到<b>上一层</b>
+                // JoinStep 的输出别名上，Worker 在本地 join 后、按本层左键重哈希前物化；ON 文本同步
+                // 改写为副本名。不这样做时裸名首个匹配会静默绑到最早那张表的列 → join 结果错误。
+                if (!cross && i > 0) {
+                    JoinKeyAliasRewrite rewrite = planJoinKeyAliases(ji, accumCols,
+                            leftAliases, leftBlocks, normalizedColumnSet(accumCols));
+                    if (rewrite != null) {
+                        links.set(i - 1, links.get(i - 1).withOutputAliases(rewrite.aliases()));
+                        for (FragmentSpec.JoinAlias a : rewrite.aliases()) accumCols.add(a.aliasName());
+                        ji = rewrite.join();
+                    }
                 }
                 JoinKeys keys = cross
                         ? new JoinKeys(List.of(), List.of())
@@ -6586,6 +6646,9 @@ public final class Planner {
                 for (GroupKeyExpression g : keys.rightComputed()) rightPageCols.add(g.derivedColumn());
                 accumCols = joinOutputColumns(jt, leftPageCols, rightPageCols,
                         keys.leftKeys(), keys.rightKeys());
+                // 本层右表已进入左侧页（下一层的左键可能限定到它）。
+                leftAliases.add(normalize(ji.rightAlias()));
+                leftBlocks.add(new ArrayList<>(rightCols));
             }
         } catch (RuntimeException e) {
             return null;   // 无法解析等值键 → 回退单机
@@ -6683,11 +6746,6 @@ public final class Planner {
                     probeBytesCache.put(key, base.filteredBytes(catalog, schema, table, filter));
                 }
                 return probeBytesCache.get(key);
-            }
-
-            @Override
-            public double expandRatio() {
-                return base.expandRatio();
             }
 
             @Override
@@ -7143,9 +7201,17 @@ public final class Planner {
     }
 
     /**
-     * 裸列键按侧列集做大小写不敏感归一：精确命中 → 原样；唯一 CI 命中 → 换成该侧实际列名；
-     * 多重命中（同名多份，如 {@code ID}/{@code Id} 并存）或无命中 → 原样（不猜，留给下游按键解析）。
-     * 表达式合成列（{@code __jk_expr_*}）不在侧列集中，天然不受影响。
+     * 裸列键按侧列集做大小写不敏感归一：精确命中 → 原样；CI 命中 → 换成该侧实际列名；
+     * <b>无命中</b>或<b>同一列名存在多个不同拼写</b>（如 {@code ID}/{@code Id} 并存）→ 原样。
+     *
+     * <p><b>为什么「同名多份」不算歧义</b>：外连接链会把每个关系的同名列完整保留在页里
+     * （见 {@link #joinOutputColumns}），一张 14 表 LEFT JOIN 的页里出现多个 {@code product_id}
+     * 完全正常 —— 它们<b>拼写相同</b>，取值来源由限定引用决定（见
+     * {@link #planJoinKeyAliases} 的消歧副本）。旧实现把「同名多份」也当成歧义直接退回原文
+     * {@code PRODUCT_ID}，运行期按精确名找不到小写 {@code product_id} → 「哈希分布键列不在输入页中」。
+     * 只有真正的大小写变体并存（{@code ID}/{@code Id}，无法确定该取哪个拼写）才不猜。</p>
+     *
+     * <p>表达式合成列 / 消歧副本列（{@code __jk_*}）在侧列集中精确命中，天然不受影响。</p>
      */
     private static String canonicalKeyColumn(String col, List<String> sideCols) {
         if (col == null || sideCols == null || sideCols.contains(col)) {
@@ -7154,13 +7220,246 @@ public final class Planner {
         String found = null;
         for (String c : sideCols) {
             if (c != null && c.equalsIgnoreCase(col)) {
-                if (found != null) {
-                    return col;   // 歧义：多个大小写变体都能命中 → 不猜
+                if (found == null) {
+                    found = c;
+                } else if (!found.equals(c)) {
+                    return col;   // 真歧义：多个大小写变体都能命中 → 不猜
                 }
-                found = c;
             }
         }
         return found != null ? found : col;
+    }
+
+    /**
+     * 链式 join 键的<b>同名重复列消歧</b>：把限定左键 {@code p1.product_id} 改写成前一层 join
+     * 输出上的唯一副本 {@code __jk_product_id_2}，并在前一层 join 之后物化该副本。
+     *
+     * <p><b>为什么必须做</b>：左深链每层保留右表全部列（外连接语义），14 表 LEFT JOIN 的页里
+     * 会出现多份 {@code product_id}。所有 join 算子按键名<b>首个匹配</b>解析，裸名
+     * {@code product_id} 会静默绑到最早那张表的列 —— 只要限定符 {@code p1} 指的不是第一张表，
+     * join 就会拿错列匹配（结果静默错误，比报错更危险）。限定符是 SQL 层唯一的消歧依据，规划期
+     * 必须把它落到一个唯一列名上。</p>
+     *
+     * <p>实现复用外连接消歧的同一套机制：{@link FragmentSpec.JoinAlias}（Worker 在本地 join 后追加
+     * 改名副本）+ 条件文本改写。只对「限定符指向本页某关系、且该列名在本页出现多次」的引用建副本；
+     * 唯一列 / 无重复列的键保持原样（交给 {@link #canonicalKeyColumn} 做大小写归一）。</p>
+     *
+     * @param ji        当前层 join（条件文本可能含 {@code alias.col}）
+     * @param pageCols  本层左侧页的实际列序（= 前一层 join 输出）
+     * @param relAliases 已进入左侧页的关系别名（左深链顺序）
+     * @param relBlocks 各关系的声明列块（与 {@code relAliases} 一一对应，按页内拼接顺序）
+     * @param usedNames 已占用的列名（normalize 后）；副本名会追加进去，避免重名
+     * @return null = 无需改写；否则返回改写后的 join + 待物化副本
+     */
+    private static JoinKeyAliasRewrite planJoinKeyAliases(LogicalPlan.JoinInfo ji,
+                                                          List<String> pageCols,
+                                                          List<String> relAliases,
+                                                          List<List<String>> relBlocks,
+                                                          java.util.Set<String> usedNames) {
+        if (ji == null || ji.condition() == null || pageCols == null
+                || relAliases == null || relAliases.isEmpty()) {
+            return null;
+        }
+        String cond = ji.condition().text();
+        List<String[]> refs = collectQualifiedRefs(cond);
+        if (refs.isEmpty()) return null;
+
+        // ① 限定引用 → 该关系列在页内的「第几次出现」（与 aliasOuterJoinKeyRefs 同一口径：
+        //    按关系顺序在页内<b>顺序</b>定位，跳过 INNER 去重掉的右键列）。
+        Map<String, Integer> occ = new HashMap<>();
+        int pos = 0;
+        for (int r = 0; r < relAliases.size() && r < relBlocks.size(); r++) {
+            List<String> cols = relBlocks.get(r);
+            if (cols == null || relAliases.get(r) == null) continue;
+            for (String col : cols) {
+                if (col == null) continue;
+                String key = normalize(col);
+                int foundIdx = -1;
+                for (int i = pos; i < pageCols.size(); i++) {
+                    if (normalize(pageCols.get(i)).equals(key)) {
+                        foundIdx = i;
+                        break;
+                    }
+                }
+                if (foundIdx < 0) continue;
+                pos = foundIdx + 1;
+                int count = 0;
+                for (int i = 0; i <= foundIdx; i++) {
+                    if (normalize(pageCols.get(i)).equals(key)) count++;
+                }
+                occ.put(normalize(relAliases.get(r)) + "\u0000" + key, count);
+            }
+        }
+
+        // ② 统计页内每个列名的出现次数：只有重复列才需要副本。
+        Map<String, Integer> duplicate = new HashMap<>();
+        for (String c : pageCols) duplicate.merge(normalize(c), 1, Integer::sum);
+
+        Map<String, String> qualified = new LinkedHashMap<>();
+        List<FragmentSpec.JoinAlias> aliases = new ArrayList<>();
+        for (String[] ref : refs) {
+            String qualifier = ref[0];
+            String column = ref[1];
+            String rel = null;
+            for (String a : relAliases) {
+                if (a != null && matchesAlias(qualifier, a)) {
+                    rel = a;
+                    break;
+                }
+            }
+            if (rel == null) continue;   // 指向右表 / 未知限定符：不在本页
+            String refKey = normalize(qualifier) + "." + normalize(column);
+            if (qualified.containsKey(refKey)) continue;
+            Integer o = occ.get(normalize(rel) + "\u0000" + normalize(column));
+            if (o == null || o <= 0) continue;
+            if (duplicate.getOrDefault(normalize(column), 0) <= 1) continue;   // 唯一列无需副本
+            String spelling = nthSpelling(pageCols, column, o);
+            if (spelling == null) continue;
+            String aliasName = JOIN_KEY_ALIAS_PREFIX + spelling + "_" + o;
+            int n = 2;
+            while (usedNames.contains(normalize(aliasName))) {
+                aliasName = JOIN_KEY_ALIAS_PREFIX + spelling + "_" + o + "_" + (n++);
+            }
+            usedNames.add(normalize(aliasName));
+            aliases.add(new FragmentSpec.JoinAlias(spelling, o, aliasName));
+            qualified.put(refKey, aliasName);
+        }
+        if (aliases.isEmpty()) return null;
+        String rewritten = rewriteQualifiedText(cond, qualified);
+        if (rewritten.equals(cond)) return null;
+        return new JoinKeyAliasRewrite(new LogicalPlan.JoinInfo(ji.joinType(), ji.leftAlias(),
+                ji.rightAlias(), new Expression.OpaqueExpr(rewritten)), aliases);
+    }
+
+    /** {@link #planJoinKeyAliases} 的结果：改写后的 join + 需要在上一/本层 join 后物化的副本。 */
+    private record JoinKeyAliasRewrite(LogicalPlan.JoinInfo join,
+                                       List<FragmentSpec.JoinAlias> aliases) {
+    }
+
+    /** 页内第 {@code occurrence} 个大小写不敏感匹配的列名拼写；不存在返回 null。 */
+    private static String nthSpelling(List<String> pageCols, String column, int occurrence) {
+        int seen = 0;
+        for (String c : pageCols) {
+            if (c != null && c.equalsIgnoreCase(column)) {
+                if (++seen == occurrence) return c;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 收集文本里所有 {@code 限定符.列} 形式的引用（跳过字符串字面量与带引号的标识符，
+     * 三段式 {@code db.schema.col} 不收集）。规则与 {@link #rewriteQualifiedText} 一致。
+     */
+    private static List<String[]> collectQualifiedRefs(String text) {
+        List<String[]> refs = new ArrayList<>();
+        if (text == null || text.isEmpty()) return refs;
+        int i = 0;
+        while (i < text.length()) {
+            char c = text.charAt(i);
+            if (c == '\'' || c == '"' || c == '`') {
+                char quote = c;
+                i++;
+                while (i < text.length()) {
+                    char d = text.charAt(i);
+                    i++;
+                    if (d == quote) {
+                        if (i < text.length() && text.charAt(i) == quote) {
+                            i++;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            if (Character.isLetter(c) || c == '_') {
+                int start = i;
+                while (i < text.length()
+                        && (Character.isLetterOrDigit(text.charAt(i)) || text.charAt(i) == '_')) {
+                    i++;
+                }
+                String first = text.substring(start, i);
+                int dot = i;
+                while (dot < text.length() && Character.isWhitespace(text.charAt(dot))) dot++;
+                if (dot < text.length() && text.charAt(dot) == '.') {
+                    int secondStart = dot + 1;
+                    while (secondStart < text.length()
+                            && Character.isWhitespace(text.charAt(secondStart))) {
+                        secondStart++;
+                    }
+                    if (secondStart < text.length()
+                            && (Character.isLetter(text.charAt(secondStart))
+                                || text.charAt(secondStart) == '_')) {
+                        int secondEnd = secondStart;
+                        while (secondEnd < text.length()
+                                && (Character.isLetterOrDigit(text.charAt(secondEnd))
+                                    || text.charAt(secondEnd) == '_')) {
+                            secondEnd++;
+                        }
+                        boolean threePart = secondEnd < text.length()
+                                && text.charAt(secondEnd) == '.';
+                        if (!threePart) {
+                            refs.add(new String[]{first, text.substring(secondStart, secondEnd)});
+                        }
+                        i = secondEnd;
+                    }
+                }
+                continue;
+            }
+            i++;
+        }
+        return refs;
+    }
+
+    /**
+     * 把 {@link FragmentSpec.JoinAlias} 转成声明字段：按「源列名 + 出现序号」在已累积的字段里
+     * 找到同类型字段，改名为副本名。找不到（类型未知 / 声明列不全）返回 null，调用方退回不声明。
+     */
+    private static List<Field> appendAliasFields(List<Field> base,
+                                                 List<FragmentSpec.JoinAlias> aliases) {
+        if (base == null || aliases == null || aliases.isEmpty()) return base;
+        List<Field> out = new ArrayList<>(base);
+        for (FragmentSpec.JoinAlias a : aliases) {
+            Field src = fieldByNameOccurrence(out, a.sourceName(), a.occurrence());
+            if (src == null) return null;
+            out.add(new Field(a.aliasName(), src.getFieldType(), src.getChildren()));
+        }
+        return out;
+    }
+
+    /** 在字段列表中取第 {@code occurrence} 个大小写不敏感同名段；不存在返回 null。 */
+    private static Field fieldByNameOccurrence(List<Field> fields, String name, int occurrence) {
+        int seen = 0;
+        for (Field f : fields) {
+            if (f.getName().equalsIgnoreCase(name)) {
+                if (++seen == occurrence) return f;
+            }
+        }
+        return null;
+    }
+
+    /** 列名集合（normalize 后），用于副本命名去重。 */
+    private static java.util.Set<String> normalizedColumnSet(List<String> columns) {
+        java.util.Set<String> out = new HashSet<>();
+        for (String c : columns) out.add(normalize(c));
+        return out;
+    }
+
+    /**
+     * 在单机 join 链的当前输出上包一层 {@link ColumnAliasOperator}，追加 join 键消歧副本
+     * （与分布式 Worker 的 {@code JoinStep.outputAliases} 同一语义：副本追加在页尾）。
+     */
+    private static PhysicalNode wrapJoinAliases(PhysicalNode node, List<FragmentSpec.JoinAlias> aliases) {
+        List<ColumnAliasOperator.Alias> core = new ArrayList<>(aliases.size());
+        for (FragmentSpec.JoinAlias a : aliases) {
+            core.add(new ColumnAliasOperator.Alias(a.sourceName(), a.occurrence(), a.aliasName()));
+        }
+        List<String> out = new ArrayList<>(node.outputColumns());
+        for (FragmentSpec.JoinAlias a : aliases) out.add(a.aliasName());
+        ColumnAliasOperator op = new ColumnAliasOperator(node.operator(), node.outputColumns(), core);
+        return new PhysicalNode("ColumnAlias" + aliases.stream()
+                .map(FragmentSpec.JoinAlias::aliasName).toList(), op, out, node);
     }
 
     /**

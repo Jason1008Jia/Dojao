@@ -577,6 +577,28 @@ public class OracleConnector implements DojaoConnector, OverwriteEnable {
     }
 
     /**
+     * <b>表级解压膨胀系数</b> —— Oracle 的元数据体量是
+     * {@code ALL_TABLES.NUM_ROWS × AVG_ROW_LEN}（<b>未压缩</b>平均行长，不含块头 / 索引），
+     * 与 join build 侧的 Arrow 列存量级接近。仍按「元数据行数 × 采样 Arrow 平均行长 /
+     * 元数据字节」实测（60s 缓存）：若表启用了 Advanced Compression 或行长口径差异较大，
+     * 会得到 > 1 的系数；比值 ≤ 1 时按 1.0，绝不下调体量。
+     *
+     * <p>该系数只影响 join 算法选型；估高最多多走一次可溢写的排序归并，估低才会运行期撞
+     * {@code build side too large}。</p>
+     */
+    @Override
+    public double joinSizeExpandRatio(String catalog, String schema, String table) {
+        return JdbcSizeEstimator.expandRatio(expandCacheKey(catalog, schema, table),
+                this, catalog, schema, table, () -> fetchRawStats(schema, table), SIZE_SAMPLE_ROWS);
+    }
+
+    /** 膨胀系数缓存的进程内唯一键（同一 URL 下不同连接器实例共享）。 */
+    private String expandCacheKey(String catalog, String schema, String table) {
+        return getClass().getName() + '\u0001' + jdbcUrl + '\u0001' + catalog
+                + '\u0001' + schema + '\u0001' + table;
+    }
+
+    /**
      * 列统计：Oracle 的 {@code num_distinct / num_nulls} 来自 {@code ALL_TAB_COLUMNS} 的统计快照，
      * 未收集统计时为 NULL → 记 {@code -1}。min/max 不在字典里，返回空。
      */

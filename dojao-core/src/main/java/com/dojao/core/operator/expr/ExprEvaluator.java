@@ -329,7 +329,7 @@ public final class ExprEvaluator {
      * 数值/布尔返回的函数（length/round/year/instr/...）与多态函数不在此列。
      * 新增字符串函数时须同步维护（口径 = ExprBuiltins / BuiltinScalars 各分类的实际返回类型）。
      */
-    private static final Set<String> STRING_RETURNING_FUNCTIONS = Set.of(
+    static final Set<String> STRING_RETURNING_FUNCTIONS = Set.of(
             // ExprBuiltins 字符串
             "concat", "concat_ws", "upper", "ucase", "lower", "lcase",
             // BuiltinScalars 字符串
@@ -350,7 +350,7 @@ public final class ExprEvaluator {
             "coalesce", "nvl", "ifnull", "if_null", "nullif", "greatest", "least");
 
     /** 静态返回数组的内置标量函数（整批全 NULL 时据此落 LIST 向量，而不是 Int64 兜底）。 */
-    private static final Set<String> LIST_RETURNING_FUNCTIONS =
+    static final Set<String> LIST_RETURNING_FUNCTIONS =
             Set.of("split", "from_str_to_array", "json_array_explode",
                     "json_array_explode_with_separator", "array_prefix");
 

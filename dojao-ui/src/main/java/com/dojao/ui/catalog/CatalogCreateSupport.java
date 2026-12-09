@@ -6,10 +6,12 @@ import com.dojao.spi.service.DojaoConnector;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -253,6 +255,62 @@ public final class CatalogCreateSupport {
         if (!missing.isEmpty()) {
             throw new IllegalArgumentException("请填写必填项: " + String.join("、", missing));
         }
+        return out;
+    }
+
+    // ==================== 更新 Catalog ====================
+
+    /**
+     * 存量属性 → 表单值：以「连接器声明的字段」为骨架，键先按完整键、再按裸名匹配
+     * （大小写不敏感）—— CLI 手写的 {@code jdbcUrl} 与 UI 写入的
+     * {@code catalog.mysql.jdbcUrl} 都能回填到同一个输入框。
+     *
+     * @return 字段完整键 → 当前值；存量里没有的字段不出现（前端落回默认值）
+     */
+    public static Map<String, String> currentValues(CatalogConnector connector, Map<String, String> stored) {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (stored == null || stored.isEmpty()) return out;
+        Map<String, String> lower = new LinkedHashMap<>();
+        for (Map.Entry<String, String> entry : stored.entrySet()) {
+            if (entry.getKey() != null) {
+                lower.putIfAbsent(entry.getKey().toLowerCase(Locale.ROOT), entry.getValue());
+            }
+        }
+        for (CatalogField field : connector.fields()) {
+            String value = stored.get(field.key());
+            if (value == null) value = stored.get(field.name());
+            if (value == null) value = lower.get(field.key().toLowerCase(Locale.ROOT));
+            if (value == null) value = lower.get(field.name().toLowerCase(Locale.ROOT));
+            if (value != null) out.put(field.key(), value);
+        }
+        return out;
+    }
+
+    /**
+     * 更新时的属性合并：表单声明过的字段以用户提交为准（留空 = 回到连接器默认值），
+     * 其余存量属性（如 {@code is_private}，CLI 手写的附加键）原样保留。
+     *
+     * <p>「是不是声明字段」按<b>去掉 {@code catalog.<scope>.} 前缀后的裸名</b>判定：
+     * 否则 CLI 写的裸键 {@code jdbcUrl} 会被当成额外属性留下，与表单新写的
+     * {@code catalog.mysql.jdbcUrl} 并存 —— 归一化时裸键优先，用户的修改被静默忽略。</p>
+     */
+    public static Map<String, String> mergeForUpdate(CatalogConnector connector,
+                                                     Map<String, String> stored,
+                                                     Map<String, String> updated) {
+        Set<String> declared = new HashSet<>();
+        for (CatalogField field : connector.fields()) {
+            declared.add(field.name().toLowerCase(Locale.ROOT));
+        }
+        Map<String, String> out = new LinkedHashMap<>();
+        if (stored != null) {
+            for (Map.Entry<String, String> entry : stored.entrySet()) {
+                if (entry.getKey() == null) continue;
+                String bare = CATALOG_PREFIX.matcher(entry.getKey().trim()).replaceFirst("");
+                if (declared.contains(bare.toLowerCase(Locale.ROOT))) continue;
+                out.put(entry.getKey(), entry.getValue());
+            }
+        }
+        if (updated != null) out.putAll(updated);
         return out;
     }
 

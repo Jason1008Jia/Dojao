@@ -429,6 +429,15 @@ public final class MaterializedCteConnector implements DojaoConnector {
         return new TableStats(catalog, schema, table, -1, -1, List.of(), -1);
     }
 
+    /**
+     * <b>表级解压膨胀系数</b> —— 物化 CTE 的切片已经是 Arrow IPC 字节（读侧按需解码成
+     * Arrow 向量），与运行期驻留量同量纲；且本连接器不报体量（{@code -1}），显式声明 1.0。
+     */
+    @Override
+    public double joinSizeExpandRatio(String catalog, String schema, String table) {
+        return 1.0;
+    }
+
     @Override
     public List<ColumnStats> getColumnStats(String catalog, String schema, String table) {
         return List.of();

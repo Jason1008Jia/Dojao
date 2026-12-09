@@ -125,7 +125,15 @@ public final class ExprTypeInference {
                  "json_array_explode_with_separator", "array_prefix" -> ArrowType.List.INSTANCE;
             // 数组长度 → BIGINT（字符串长度 length 同口径，见 ExprBuiltins.length）
             case "size" -> INT64;
-            default -> null;
+            // ★兜底消费 ExprEvaluator 的运行期分类表：to_date / upper / trim / date_add 等
+            //   返回字符串类别的函数此前不在本表 → 推断 null → CaseProject 落「按页实际值猜型」
+            //   的兜底路径（全 NULL 首见页猜 Float8、字符串页猜 Utf8，列型跨页漂移）。这里统一
+            //   声明为 Utf8，与运行期把日期时间/字符串结果落文本矢量的口径一致。
+            default -> ExprEvaluator.STRING_RETURNING_FUNCTIONS.contains(name)
+                    ? ArrowType.Utf8.INSTANCE
+                    : ExprEvaluator.LIST_RETURNING_FUNCTIONS.contains(name)
+                            ? ArrowType.List.INSTANCE
+                            : null;
         };
     }
 

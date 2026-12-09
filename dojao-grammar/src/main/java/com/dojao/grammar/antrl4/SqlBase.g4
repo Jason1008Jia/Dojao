@@ -29,6 +29,7 @@ statement
     | SHOW TABLES ((FROM|IN) qualifiedName)? (LIKE pattern=string)?    # showTables
     | SHOW COLUMNS (FROM|IN) qualifiedName                           # showColumns
     | SHOW CREATE TABLE qualifiedName                               # showCreateTable
+    | SHOW CREATE CATALOG identifier                                # showCreateCatalog
     | (DESCRIBE | DESC) qualifiedName                               # describe
     | EXPLAIN (ANALYZE VERBOSE?)? statement                            # explain
     ;

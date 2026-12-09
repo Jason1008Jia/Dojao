@@ -103,11 +103,15 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
     private static final int STATS_CACHE_MAX_ENTRIES = 1024;
     private static final ConcurrentHashMap<String, CachedTableStats> STATS_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, CachedBytes> BYTES_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, CachedExpand> EXPAND_CACHE = new ConcurrentHashMap<>();
 
     private record CachedTableStats(long stampNanos, TableStats stats) {
     }
 
     private record CachedBytes(long stampNanos, long bytes) {
+    }
+
+    private record CachedExpand(long stampNanos, double ratio) {
     }
 
     /** Arrow 内存分配器，用于 JDBC → Arrow 转换。 */
@@ -571,6 +575,54 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
         return stats;
     }
 
+    /**
+     * 表级<b>解压膨胀系数</b> —— ClickHouse 的 {@code system.tables.total_bytes} 是<b>压缩后</b>的
+     * 落盘字节（MergeTree 列存 + LZ4/ZSTD），而 join build 侧驻留内存是<b>解压后</b>的 Arrow 列存。
+     * 若不换算，引擎会把大表当成小 2~5 倍的表，规划期误选不可溢写的 HASH，运行期撞
+     * {@code build side too large}（详见 {@code JoinDecider} 的类注释）。
+     *
+     * <p>比例直接取 {@code system.columns} 的实测值：
+     * {@code sum(data_uncompressed_bytes) / sum(data_compressed_bytes)}，按表缓存 60s。
+     * 读不到（无权限 / 非 MergeTree / 空表）→ {@code 1.0}，行为与旧版一致。</p>
+     *
+     * <p><b>为什么可以保守地宁大勿小</b>：该系数只影响 join 算法选型，不影响正确性；估高最多让
+     * 本可 HASH 的 join 改走可溢写的 SORT_MERGE（慢一点），估低才会运行期失败。因此即便某些
+     * 降级路径（EXPLAIN + 采样行宽本身已是解压后字节）被重复放大，也只会更保守。</p>
+     */
+    @Override
+    public double joinSizeExpandRatio(String catalog, String schema, String table) {
+        String cacheKey = jdbcUrl + '\u0001' + schema + '\u0001' + table;
+        long now = System.nanoTime();
+        CachedExpand cached = EXPAND_CACHE.get(cacheKey);
+        if (cached != null && now - cached.stampNanos() < STATS_CACHE_TTL_NANOS) {
+            return cached.ratio();
+        }
+        double ratio = 1.0;
+        try (Connection conn = getConnection();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT sum(data_compressed_bytes) AS c, sum(data_uncompressed_bytes) AS u"
+                     + " FROM system.columns WHERE database = ? AND table = ?")) {
+            ps.setString(1, schema);
+            ps.setString(2, table);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    long compressed = rs.getLong("c");
+                    boolean cNull = rs.wasNull();
+                    long uncompressed = rs.getLong("u");
+                    boolean uNull = rs.wasNull();
+                    if (!cNull && !uNull && compressed > 0 && uncompressed > 0) {
+                        // 上限 100 防止异常的元数据把规划彻底推向「永远排序归并」。
+                        ratio = Math.min(100.0, Math.max(1.0, (double) uncompressed / compressed));
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            // 权限不足 / 引擎没有该统计 → 不换算（1.0），由全局兜底 query.join.compressedExpandRatio 决定
+        }
+        putCached(EXPAND_CACHE, cacheKey, new CachedExpand(now, ratio));
+        return ratio;
+    }
+
     /** 写入统计缓存；超过上限先清过期项，仍满则整体清空（统计只是启发式，不做精细淘汰）。 */
     private static <V> void putCached(ConcurrentHashMap<String, V> cache, String key, V value) {
         if (cache.size() >= STATS_CACHE_MAX_ENTRIES) {
@@ -578,7 +630,8 @@ public class ClickHouseConnector implements DojaoConnector, OverwriteEnable {
             cache.entrySet().removeIf(e -> {
                 Object v = e.getValue();
                 long stamp = v instanceof CachedTableStats t ? t.stampNanos()
-                        : v instanceof CachedBytes b ? b.stampNanos() : now;
+                        : v instanceof CachedBytes b ? b.stampNanos()
+                        : v instanceof CachedExpand x ? x.stampNanos() : now;
                 return now - stamp >= STATS_CACHE_TTL_NANOS;
             });
             if (cache.size() >= STATS_CACHE_MAX_ENTRIES) {

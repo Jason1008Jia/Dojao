@@ -12,12 +12,17 @@ import com.dojao.spi.service.DojaoConnector;
  * <p>纯函数、无状态、无 IO（统计由调用方通过 {@link #estimateBytes} 先探好后传入），
  * 与 {@link ParallelismCalculator} 同款风格 —— 便于离线单测把「什么体量落到什么算法」钉死。</p>
  *
- * <h3>判定依据：两个数 + 一个保守系数</h3>
+ * <h3>判定依据：两个数 + 两个保守系数</h3>
  * <pre>
  *   s = 单侧估算体量（字节，已含解压膨胀系数）
  *   U = 单台 Worker 的 join 内存预算（{@link #unit}）
  *   f = 倾斜保守系数（{@code query.join.skewRatio}，默认 1.5，只作用于哈希可行性）
+ *   o = 哈希表内存开销系数（{@code query.join.hashOverheadRatio}，默认 1.4，只作用于哈希可行性）
  * </pre>
+ *
+ * <p>{@code o} 修正「数据字节 ≠ 哈希表驻留内存」：运行期 {@code JoinHashTable} 还要 key 列副本、
+ * bucket / rowHash / 行号索引数组与 Arrow 容量取整。判定哈希可行性时先按 {@code f} 做倾斜放大，
+ * 再按 {@code o} 做结构开销放大（见 {@link #hashBuildBytes}），与运行期 build 守卫同口径。</p>
  *
  * <p>{@code U} 由「配置 slot 内存」与心跳上报的两项现实封顶共同决定：<b>最弱一台 Worker 的
  * 物理可用内存</b>（× {@code query.join.workerMemRatio}）与<b>引擎堆外余量</b>
@@ -178,19 +183,16 @@ public final class JoinDecider {
         }
 
         /**
-         * 解压膨胀系数（≥ 1.0）：{@code stats()} 报的是物理存储量（文件型数据源 = 压缩后字节），
-         * 而 join build 侧驻留内存是解压后的列式向量。默认 1.0 = 不膨胀。
-         */
-        default double expandRatio() {
-            return 1.0;
-        }
-
-        /**
-         * 解压膨胀系数（<b>表级</b>）：同一连接器下不同表的压缩特性可能不同，默认委托
-         * {@link #expandRatio()}（向后兼容）。
+         * 解压膨胀系数（<b>表级</b>，≥ 1.0）：{@code stats()} 报的是物理存储量（列存 / ZIP / ORC /
+         * Parquet 报的是压缩后字节），而 join build 侧驻留内存是解压后的列式向量。同一连接器下
+         * 不同表的压缩特性可能不同，故按表给值。
+         *
+         * <p>连接器实现见 {@code DojaoConnector#joinSizeExpandRatio(String, String, String)}
+         * （强制实现）。默认 1.0 只是给测试 / 自定义探查的兜底，真实连接器适配器
+         * （{@link #of}）总是覆盖它。</p>
          */
         default double expandRatio(String catalog, String schema, String table) {
-            return expandRatio();
+            return 1.0;
         }
 
         /** 把连接器适配成探查接缝（连接器本就继承 {@code DataSourceMetaService}，这三个方法都已在册）。 */
@@ -209,12 +211,6 @@ public final class JoinDecider {
                 @Override
                 public long filteredBytes(String catalog, String schema, String table, String filter) {
                     return connector.estimateBytes(catalog, schema, table, filter);
-                }
-
-                @Override
-                public double expandRatio() {
-                    // 无表上下文时退回连接器的无参声明；配置值是全局兜底。
-                    return Math.max(connector.joinSizeExpandRatio(), ResourceConfig.joinCompressedExpandRatio());
                 }
 
                 @Override
@@ -363,7 +359,33 @@ public final class JoinDecider {
     }
 
     /**
-     * 哈希可行性：build 侧按倾斜保守系数放大后仍 {@code ≤ U × query.join.largeRatio}。
+     * 哈希可行性判定的<b>内存口径</b>：数据字节 → 倾斜放大 → 哈希表结构开销放大。
+     *
+     * <p>为什么不能直接拿数据字节判：运行期 {@code JoinHashTable.estimateMemoryBytes()} 统计的是
+     * <b>整个哈希表</b>驻留内存 —— 除行数据外还有 key 列副本（key 同时存在于 keyVectors 与
+     * buildVectors）、bucket / rowHash / 每组头尾指针 / 逐行 next 索引数组，以及 Arrow 变长列
+     * 按 2 次幂扩容后的容量。窄行时这部分可达数据字节的 30%~50%，只按数据字节判会让「规划认为
+     * 装得下」的 build 侧在运行期刚好越过每分区预算而 fail-fast（线上表现为
+     * {@code build side too large: 224.26 MB exceeds per-partition budget 224.00 MB} 这类临界超限）。</p>
+     *
+     * <p>系数 {@code query.join.hashOverheadRatio} 默认 1.4，与倾斜系数串联：先按最热分区假设放大，
+     * 再按哈希表开销放大。未知（{@link #UNKNOWN}）保持未知。</p>
+     */
+    public static long hashBuildBytes(long dataBytes) {
+        long skewed = skewAdjustedBytes(dataBytes);
+        if (skewed < 0) {
+            return skewed;
+        }
+        double factor = ResourceConfig.joinHashOverheadRatio();
+        if (factor <= 1.0) {
+            return skewed;
+        }
+        double scaled = skewed * factor;
+        return scaled >= (double) Long.MAX_VALUE ? Long.MAX_VALUE : (long) Math.ceil(scaled);
+    }
+
+    /**
+     * 哈希可行性：build 侧数据字节按倾斜与哈希表开销放大后仍 {@code ≤ U × query.join.largeRatio}。
      *
      * <p>体量未知（{@link #UNKNOWN}）或 {@code U ≤ 0} → {@code false}（无法证明装得下，
      * 交给可溢写的排序归并）。<b>只用于 HASH</b>：广播整份复制、不按 key 分区，与倾斜无关；
@@ -373,7 +395,7 @@ public final class JoinDecider {
         if (buildBytes < 0 || unit <= 0) {
             return false;
         }
-        return skewAdjustedBytes(buildBytes) <= unit * ResourceConfig.joinLargeRatio();
+        return hashBuildBytes(buildBytes) <= unit * ResourceConfig.joinLargeRatio();
     }
 
     /** 单侧体量相对 {@code U} 的档位。{@code bytes < 0}（未知）一律当 {@link Tier#LARGE}（保守，但其实用不到）。 */
@@ -418,9 +440,9 @@ public final class JoinDecider {
 
         Tier leftTier = tier(leftBytes, unit);
         Tier rightTier = tier(rightBytes, unit);
-        // 哈希可行性按倾斜保守放大后的档位判定；广播（整份复制、不分区）与排序归并（可溢写）
-        // 不受该系数影响，仍用原始档位。
-        Tier hashTier = tier(skewAdjustedBytes(rightBytes), unit);
+        // 哈希可行性按倾斜保守 + 哈希表结构开销放大后的档位判定；广播（整份复制、不分区）与排序归并
+        // （可溢写）不受该系数影响，仍用原始档位。
+        Tier hashTier = tier(hashBuildBytes(rightBytes), unit);
         String who = joinType + ", 左=" + leftBytes + "B/右=" + rightBytes + "B, U=" + unit + "B, workers=" + workers;
 
         // ① 广播：右表（build 侧）够小、左表（probe 侧）够大 —— 复制小表比打散大表划算。
@@ -448,10 +470,16 @@ public final class JoinDecider {
                 unit, why + "（" + who + "）");
     }
 
-    /** 理由文案里的倾斜口径说明（系数 = 1.0 时为空串，保持旧文案不啰嗦）。 */
+    /** 理由文案里的保守口径说明（两个系数都为 1.0 时为空串，保持旧文案不啰嗦）。 */
     private static String skewNote() {
         double f = ResourceConfig.joinSkewRatio();
-        return f > 1.0 ? String.format("（build 体量按倾斜保守系数 ×%.2f 放大后判定）", f) : "";
+        double o = ResourceConfig.joinHashOverheadRatio();
+        if (f <= 1.0 && o <= 1.0) return "";
+        StringBuilder sb = new StringBuilder("（build 体量");
+        if (f > 1.0) sb.append(String.format("按倾斜保守系数 ×%.2f", f));
+        if (f > 1.0 && o > 1.0) sb.append(" 再");
+        if (o > 1.0) sb.append(String.format("按哈希表内存开销 ×%.2f", o));
+        return sb.append(" 放大后判定）").toString();
     }
 
     /**
@@ -472,7 +500,7 @@ public final class JoinDecider {
                     unit, "build 侧体量未知 → 走最保守的可溢写排序归并");
         }
         Tier rightTier = tier(rightBytes, unit);
-        Tier hashTier = tier(skewAdjustedBytes(rightBytes), unit);
+        Tier hashTier = tier(hashBuildBytes(rightBytes), unit);
         String who = joinType + ", 左=未知/右=" + rightBytes + "B, U=" + unit + "B";
         if (rightTier == Tier.SMALL && broadcastSafe(joinType) && ResourceConfig.joinBroadcastEnabled()) {
             return new Decision(Algorithm.BROADCAST, BuildSide.RIGHT, Tier.LARGE, rightTier, UNKNOWN, rightBytes,

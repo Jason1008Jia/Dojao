@@ -48,6 +48,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
+import java.util.zip.ZipFile;
 
 /**
  * Excel（.xlsx / .xlsm）连接器 —— 把工作簿当数据源参与联邦查询。
@@ -326,6 +327,46 @@ public class ExcelConnector implements DojaoConnector {
     @Override
     public List<ColumnStats> getColumnStats(String catalog, String schema, String table) {
         return List.of();
+    }
+
+    /**
+     * <b>表级解压膨胀系数</b> —— xlsx / xlsm 本质是 <b>ZIP 容器</b>：{@link #getTableStats} 报的是
+     * 压缩后的文件长度，而读取时要把条目解压成 XML、再转成 Arrow 列式向量，两者不是一个量级。
+     *
+     * <p>这里直接读 ZIP 中央目录里的<b>未压缩条目字节和 / 文件长度</b>（只读目录，不解压数据），
+     * 作为「压缩 → 逻辑数据」的实测系数。它可能略高于 Arrow 的实际驻留量（XML 比列存啰嗦），
+     * 但方向保守：估高最多让 Excel 一侧的 join 走可溢写的排序归并；估低才会运行期撞
+     * {@code build side too large}。文件不存在 / 读失败 → 1.0（不膨胀）。</p>
+     */
+    @Override
+    public double joinSizeExpandRatio(String catalog, String schema, String table) {
+        Path file = fileForSchema(catalog, schema);
+        if (file == null) {
+            return 1.0;
+        }
+        try {
+            long packed = Files.size(file);
+            if (packed <= 0) {
+                return 1.0;
+            }
+            long unpacked = 0;
+            try (ZipFile zip = new ZipFile(file.toFile())) {
+                var entries = zip.entries();
+                while (entries.hasMoreElements()) {
+                    long size = entries.nextElement().getSize();
+                    if (size > 0) {
+                        unpacked += size;
+                    }
+                }
+            }
+            if (unpacked <= packed) {
+                return 1.0;
+            }
+            return Math.min(100.0, (double) unpacked / packed);
+        } catch (Exception e) {
+            // 损坏 / 权限 / 非 ZIP 结构 → 不膨胀，退化为旧行为（只影响算法选型，不影响正确性）
+            return 1.0;
+        }
     }
 
     // ==================== 读取 ====================

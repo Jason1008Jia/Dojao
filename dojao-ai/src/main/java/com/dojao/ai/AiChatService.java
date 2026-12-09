@@ -1,9 +1,12 @@
 package com.dojao.ai;
 
+import dev.langchain4j.data.message.SystemMessage;
+import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.openai.OpenAiChatModel;
 
 import java.time.Duration;
+import java.util.List;
 
 /**
  * 单轮对话服务：把一条用户消息交给 LLM，整段返回回复文本（同步，非流式）。
@@ -52,5 +55,20 @@ public class AiChatService {
             throw new IllegalStateException("AI 未配置：请在「AI 模型管理」填写服务地址与密钥");
         }
         return model().chat(message);
+    }
+
+    /**
+     * 带系统提示词的单轮对话（供 AI 记忆注入 / 记忆复验复用）；{@code system} 为空时退化为
+     * {@link #chat(String)}。
+     */
+    public String chat(String system, String message) {
+        if (system == null || system.isBlank()) {
+            return chat(message);
+        }
+        if (!config.configured()) {
+            throw new IllegalStateException("AI 未配置：请在「AI 模型管理」填写服务地址与密钥");
+        }
+        return model().chat(List.of(SystemMessage.from(system), UserMessage.from(message)))
+                .aiMessage().text();
     }
 }

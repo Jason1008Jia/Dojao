@@ -117,12 +117,14 @@ public final class StageScheduler {
                            String rightFilter, FragmentSpec.JoinAlgorithm algorithm,
                            List<String> rightColumns, List<String> leftPartitionKeys,
                            String onLeftFilter, String onRightFilter,
-                           List<GroupKeyExpression> leftComputed, List<GroupKeyExpression> rightComputed) {
+                           List<GroupKeyExpression> leftComputed, List<GroupKeyExpression> rightComputed,
+                           List<FragmentSpec.JoinAlias> outputAliases) {
         public JoinLink {
             onLeftFilter = blankToNull(onLeftFilter);
             onRightFilter = blankToNull(onRightFilter);
             leftComputed = leftComputed == null ? List.of() : List.copyOf(leftComputed);
             rightComputed = rightComputed == null ? List.of() : List.copyOf(rightComputed);
+            outputAliases = outputAliases == null ? List.of() : List.copyOf(outputAliases);
             // ON 单侧残差谓词与算法无关：HASH / SORT_MERGE 均在匹配阶段按同一语义求值
             //（HashJoinOperator / SortMergeJoinOperator），算法保持调用方结论，不再强制降级。
         }
@@ -137,7 +139,7 @@ public final class StageScheduler {
                         String onLeftFilter, String onRightFilter) {
             this(leftKeys, rightKeys, joinType, rightCatalog, rightSchema, rightTable, rightProbe, rightFilter,
                     algorithm, rightColumns, leftPartitionKeys, onLeftFilter, onRightFilter,
-                    List.of(), List.of());
+                    List.of(), List.of(), List.of());
         }
 
         /** 未指定算法 → 哈希 join（既有行为）。 */
@@ -185,14 +187,21 @@ public final class StageScheduler {
         public JoinLink withOnFilters(String onLeft, String onRight) {
             return new JoinLink(leftKeys, rightKeys, joinType, rightCatalog, rightSchema, rightTable, rightProbe,
                     rightFilter, algorithm, rightColumns, leftPartitionKeys, onLeft, onRight,
-                    leftComputed, rightComputed);
+                    leftComputed, rightComputed, outputAliases);
         }
 
         /** JOIN ON 表达式键合成列：左右两侧在本地 join 之前物化的派生列。 */
         public JoinLink withKeyComputed(List<GroupKeyExpression> left, List<GroupKeyExpression> right) {
             return new JoinLink(leftKeys, rightKeys, joinType, rightCatalog, rightSchema, rightTable, rightProbe,
                     rightFilter, algorithm, rightColumns, leftPartitionKeys, onLeftFilter, onRightFilter,
-                    left, right);
+                    left, right, outputAliases);
+        }
+
+        /** 本层 join 输出上追加的同名列消歧副本（Worker 在本地 join 之后套用）。 */
+        public JoinLink withOutputAliases(List<FragmentSpec.JoinAlias> aliases) {
+            return new JoinLink(leftKeys, rightKeys, joinType, rightCatalog, rightSchema, rightTable, rightProbe,
+                    rightFilter, algorithm, rightColumns, leftPartitionKeys, onLeftFilter, onRightFilter,
+                    leftComputed, rightComputed, aliases);
         }
 
         /**
@@ -429,6 +438,9 @@ public final class StageScheduler {
                 }
                 next.add(f);
             }
+            // 本层 join 之后追加的同名列消歧副本（Worker 侧 JoinStep.outputAliases 同序追加）
+            next = appendAliasFields(next, lj.outputAliases());
+            if (next == null) return null;
             // 本层输出是下一层的左页：下一层 join 的表达式键在重分区前物化（追加到页尾）
             next = AbstractDistributedOperator.appendJoinKeyComputed(
                     next, links.get(j).leftComputed());
@@ -436,6 +448,33 @@ public final class StageScheduler {
             out = next;
         }
         return out;
+    }
+
+    /**
+     * 把本层 join 输出的消歧副本追加到声明字段：按「源列名 + 出现序号」定位同类型字段并改名。
+     * 找不到（声明列不全 / 类型未知）→ 返回 null，让调用方退回不声明（不猜）。
+     */
+    private static List<Field> appendAliasFields(List<Field> base,
+                                                 List<FragmentSpec.JoinAlias> aliases) {
+        if (base == null || aliases == null || aliases.isEmpty()) return base;
+        List<Field> out = new ArrayList<>(base);
+        for (FragmentSpec.JoinAlias a : aliases) {
+            Field src = fieldByNameOccurrence(out, a.sourceName(), a.occurrence());
+            if (src == null) return null;
+            out.add(new Field(a.aliasName(), src.getFieldType(), src.getChildren()));
+        }
+        return out;
+    }
+
+    /** 取第 {@code occurrence} 个大小写不敏感同名段；不存在返回 null。 */
+    private static Field fieldByNameOccurrence(List<Field> fields, String name, int occurrence) {
+        int seen = 0;
+        for (Field f : fields) {
+            if (f.getName().equalsIgnoreCase(name)) {
+                if (++seen == occurrence) return f;
+            }
+        }
+        return null;
     }
 
     /**
@@ -1307,7 +1346,7 @@ public final class StageScheduler {
                                 l.rightCatalog(), l.rightSchema(), l.rightTable(), l.rightProbe(),
                                 l.rightFilter(), FragmentSpec.JoinAlgorithm.HASH, l.rightColumns(),
                                 l.leftPartitionKeys(), l.onLeftFilter(), l.onRightFilter(),
-                                l.leftComputed(), l.rightComputed()))
+                                l.leftComputed(), l.rightComputed(), l.outputAliases()))
                 .toList();
     }
 
@@ -1680,7 +1719,9 @@ public final class StageScheduler {
                         declaredFieldsFor(link, sourceAt(sources, k)),
                         leftFieldsForChain(k, firstCatalog, firstSchema, firstTable, firstColumns,
                                 firstProbe, links, sources))
-                        .withOnFilters(link.onLeftFilter(), link.onRightFilter());
+                        .withOnFilters(link.onLeftFilter(), link.onRightFilter())
+                        // 同名列消歧副本：本层 join 输出先追加副本，下一层左键（已改写成副本名）才解析得到。
+                        .withOutputAliases(link.outputAliases());
                 FragmentSpec.PartitionStep nextPartition = feedBroadcast
                         ? FragmentSpec.PartitionStep.broadcast(nextLeftExchange, next.leftKeys(), bw,
                                 lastOwnerWorkerIds, FragmentSpec.Distribution.FIXED, w)
@@ -2329,7 +2370,8 @@ public final class StageScheduler {
                         declaredFieldsFor(link, sourceAt(sources, k)),
                         leftFieldsForChain(k, firstCatalog, firstSchema, firstTable, firstColumns,
                                 firstProbe, links, sources))
-                        .withOnFilters(link.onLeftFilter(), link.onRightFilter());
+                        .withOnFilters(link.onLeftFilter(), link.onRightFilter())
+                        .withOutputAliases(link.outputAliases());
                 // ★左分区键：普通哈希 join = leftKeys；末层 CROSS 无 join 键 ⇒ 左表全列打散
                 FragmentSpec.PartitionStep nextPartition = new FragmentSpec.PartitionStep(
                         nextLeftExchange, next.leftPartitionKeys(), n, ownerWorkerIds);
@@ -2651,7 +2693,8 @@ public final class StageScheduler {
                         declaredFieldsFor(link, sourceAt(sources, k)),
                         leftFieldsForChain(k, firstCatalog, firstSchema, firstTable, firstColumns,
                                 firstProbe, links, sources))
-                        .withOnFilters(link.onLeftFilter(), link.onRightFilter());
+                        .withOnFilters(link.onLeftFilter(), link.onRightFilter())
+                        .withOutputAliases(link.outputAliases());
                 FragmentSpec.PartitionStep nextPartition = new FragmentSpec.PartitionStep(
                         nextLeftExchange, next.leftPartitionKeys(), n, ownerWorkerIds);
                 fragments.add(new FragmentSpec.MiddleJoinConsumer(

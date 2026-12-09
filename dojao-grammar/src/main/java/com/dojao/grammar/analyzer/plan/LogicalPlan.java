@@ -287,6 +287,7 @@ public sealed interface LogicalPlan {
     record ShowTables(Optional<List<String>> qualifiedName, Optional<String> likePattern) implements LogicalPlan {}
     record ShowColumns(List<String> qualifiedName) implements LogicalPlan {}
     record ShowCreateTable(List<String> qualifiedName) implements LogicalPlan {}
+    record ShowCreateCatalog(String name) implements LogicalPlan {}
     record Describe(List<String> qualifiedName) implements LogicalPlan {}
     record Explain(LogicalPlan statement, boolean analyze, boolean verbose) implements LogicalPlan {
         public Explain(LogicalPlan statement) {

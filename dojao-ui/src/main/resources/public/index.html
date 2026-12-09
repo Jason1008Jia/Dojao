@@ -67,6 +67,17 @@
       <div class="catalog-sidebar-title">
         <span>Catalog 浏览</span>
         <span class="catalog-title-actions">
+          <!-- 搜索：点一下在标题下方瞬间展开搜索条，跨 catalog / schema / 表 / 字段实时匹配（见 js/catalog.js） -->
+          <button type="button" id="catalog-search-btn" class="catalog-refresh-btn"
+                  title="搜索 catalog / schema / 表 / 字段"
+                  aria-label="搜索" aria-expanded="false"
+                  onclick="toggleCatalogSearch()">
+            <svg class="cat-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                 stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"/>
+              <path d="m21 21-4.35-4.35"/>
+            </svg>
+          </button>
           <!-- 新建 catalog：打开「连接器卡片 → 表单」向导，后台执行 CREATE CATALOG（见 js/catalog-create.js） -->
           <button type="button" id="catalog-create-btn" class="catalog-refresh-btn catalog-new-btn"
                   title="新建 catalog（选择连接器填表单，无需写 SQL）"
@@ -89,9 +100,18 @@
           </button>
         </span>
       </div>
+      <div class="catalog-search-row hidden" id="catalog-search-row">
+        <input type="text" id="catalog-search-input" class="catalog-search-input"
+               placeholder="搜索 catalog / schema / 表 / 字段"
+               autocomplete="off" spellcheck="false" aria-label="搜索 catalog 元数据">
+        <button type="button" id="catalog-search-clear" class="catalog-search-clear"
+                title="清除搜索" aria-label="清除">&times;</button>
+      </div>
       <div class="catalog-tree" id="catalog-tree">
         <div class="catalog-loading">加载中&hellip;</div>
       </div>
+      <!-- 搜索结果：与目录树二选一显示（搜索条展开且有输入时顶替树，见 js/catalog.js） -->
+      <div class="catalog-search-results hidden" id="catalog-search-results"></div>
       <!-- 左下角【管理】：点击弹出 函数管理 / AI 模型管理 / 页面设置（见 js/manage.js）-->
       <div class="catalog-sidebar-footer">
         <button type="button" class="catalog-manage-btn app-menu-anchor" id="catalog-manage-btn"

@@ -401,6 +401,61 @@ public final class NodeMemory {
         return out;
     }
 
+    /**
+     * 诊断用内存全账：根「已用 / 预算（用量%、水位、不可溢写预约）」+ 全部存活子分配器（含嵌套）
+     * 的「名字 已用 / 上限」，按已用量降序。
+     *
+     * <p>供算子链捕获 Arrow {@code OutOfMemoryException} 时打印 —— Arrow 的 OOM 文案只报
+     * <b>叶子分配器自己</b>的在账量（既不是它的上限，也不是根的用量），单看数字容易误判；
+     * 这里一次给出「叶子 → 父级 → 根」的整条账，能直接判定是谁撞了谁。</p>
+     */
+    public String allocationReport() {
+        refresh();
+        StringBuilder sb = new StringBuilder(512);
+        sb.append("root ").append(formatBytes(root.getAllocatedMemory()))
+                .append(" / ").append(formatBytes(directBudget))
+                .append("（用量 ").append(String.format("%.1f%%", directUsageRatio() * 100)).append("）")
+                .append("，水位 ").append(lowWatermark).append('~').append(highWatermark)
+                .append("，不可溢写预约 ").append(formatBytes(reservedBytes()))
+                .append(" / ").append(formatBytes(reserveBudget));
+        List<BufferAllocator> children = new ArrayList<>(root.getChildAllocators());
+        children.sort((a, b) -> Long.compare(safeAllocated(b), safeAllocated(a)));
+        for (BufferAllocator child : children) {
+            appendAllocatorTree(sb, child, 1);
+        }
+        return sb.toString();
+    }
+
+    private static void appendAllocatorTree(StringBuilder sb, BufferAllocator allocator, int depth) {
+        sb.append('\n').append("  ".repeat(depth))
+                .append(allocator.getName()).append(' ').append(formatBytes(safeAllocated(allocator)));
+        try {
+            long limit = allocator.getLimit();
+            if (limit > 0) {
+                sb.append(" / ").append(formatBytes(limit));
+            }
+        } catch (Throwable ignored) {
+            // 并发 close 的分配器读不到上限：只报已用量
+        }
+        List<BufferAllocator> children;
+        try {
+            children = new ArrayList<>(allocator.getChildAllocators());
+        } catch (Throwable ignored) {
+            return;
+        }
+        for (BufferAllocator child : children) {
+            appendAllocatorTree(sb, child, depth + 1);
+        }
+    }
+
+    private static long safeAllocated(BufferAllocator allocator) {
+        try {
+            return allocator.getAllocatedMemory();
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
     // ==================== 内部 ====================
 
     /** 刷新各类别的当前用量与峰值；同时剪除已 close 的子分配器（避免长跑进程里列表无限增长）。 */

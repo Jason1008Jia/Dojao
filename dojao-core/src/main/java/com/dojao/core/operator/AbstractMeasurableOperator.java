@@ -64,6 +64,10 @@ public abstract class AbstractMeasurableOperator implements MeasurableOperator {
             return page;
         } catch (Exception e) {
             preserveInterrupt(e);
+            // Arrow OOM 的第一现场：打印「叶子/父级/根 + 水位 + 预约」全账（同一 OOM 只打一次）。
+            // Arrow 文案里的 Current allocation 只是叶子自用，不是上限，必须靠全账定位。
+            OomDiagnostics.logIfArrowOom("Operator " + stats.getOperatorId()
+                    + "（" + stats.getOperatorType() + "）next()", e);
             throw new RuntimeException("Operator " + stats.getOperatorId() + " next failed: "
                     + rootCauseSummary(e), e);
         }

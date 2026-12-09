@@ -101,6 +101,16 @@ public class AggregationHashTable extends RowHashTable implements Slot {
      */
     private Field[] resolvedValueFields;
 
+    /** 各聚合第一输入列的 Field（首次输入时解析；输出列按规范类型重建时需要）。 */
+    private Field[] resolvedInputFields;
+
+    /**
+     * 输入列「数据确认」规范类型查询（列名 → ArrowType，未观察过 → null）。
+     * 由 {@link HashAggregationOperator} 注入；全 NULL 首见页的类型只是猜测，后续带值页确认后
+     * 必须升级 —— 结果列 / 溢写状态列 / 归并压缩中间文件一律以它为准，不能锁定首见页类型。
+     */
+    private final java.util.function.Function<String, ArrowType> canonicalTypes;
+
     // 批量聚合扩展：任一聚合实现 BatchAggregateFunction → 页内按 group 归组后批量累加。
     // 内置五函数不实现 → batchEnabled=false，走原逐行路径，性能零影响。
     private final boolean batchEnabled;
@@ -121,7 +131,20 @@ public class AggregationHashTable extends RowHashTable implements Slot {
                                 List<String> keyColumns,
                                 List<Field> keyFields,
                                 List<AggregationSpec> specList) {
+        this(allocator, keyColumns, keyFields, specList, null);
+    }
+
+    /**
+     * @param canonicalTypes 输入列「数据确认」规范类型查询（null = 旧口径，只信首见页类型）。
+     *                       由 {@link HashAggregationOperator} 注入，见 {@link InputTypeCanonicalizer}。
+     */
+    public AggregationHashTable(BufferAllocator allocator,
+                                List<String> keyColumns,
+                                List<Field> keyFields,
+                                List<AggregationSpec> specList,
+                                java.util.function.Function<String, ArrowType> canonicalTypes) {
         super(allocator, keyColumns, keyFields);
+        this.canonicalTypes = canonicalTypes;
 
         this.specs = specList.toArray(new AggregationSpec[0]);
         this.aggregates = new AggregateFunction<?>[this.specs.length];
@@ -449,17 +472,29 @@ public class AggregationHashTable extends RowHashTable implements Slot {
         resolvedOutputTypes = new ArrowType[specs.length];
         resolvedOutputFields = new Field[specs.length];
         resolvedValueFields = new Field[specs.length];
+        resolvedInputFields = new Field[specs.length];
         for (int i = 0; i < specs.length; i++) {
             inputColIndices[i] = indexOf(fields, inputColumns[i]);
             valueColIndices[i] = indexOf(fields, valueColumns[i]);
-            Field inputField = inputColIndices[i] >= 0 ? fields.get(inputColIndices[i]) : null;
-            Field valueField = valueColIndices[i] >= 0 ? fields.get(valueColIndices[i]) : null;
+            // ★规范类型优先：本表建表时若已有「数据确认」的列类型（如首见页全 NULL 后被
+            //   带值页升级），结果列/溢写状态列必须按确认类型建，不能锁定首见页的猜测。
+            Field inputField = applyCanonical(inputColIndices[i] >= 0 ? fields.get(inputColIndices[i]) : null);
+            Field valueField = applyCanonical(valueColIndices[i] >= 0 ? fields.get(valueColIndices[i]) : null);
             ArrowType inputType = inputField == null ? null : inputField.getType();
             resolvedOutputTypes[i] = resultTypeFor(specs[i], inputType);
             resolvedOutputFields[i] = specs[i].outputField(specs[i].outputColumn(), inputField, valueField);
             resolvedValueFields[i] = valueField;
+            resolvedInputFields[i] = inputField;
         }
         indicesResolved = true;
+    }
+
+    /** 把列的 Arrow 类型替换成规范类型（未注入查询函数 / 未观察过 / 相同 → 原样返回）。 */
+    private Field applyCanonical(Field f) {
+        if (f == null || canonicalTypes == null) return f;
+        ArrowType canon = canonicalTypes.apply(f.getName());
+        if (canon == null || canon.equals(f.getType())) return f;
+        return new Field(f.getName(), new FieldType(f.isNullable(), canon, null, f.getMetadata()), f.getChildren());
     }
 
     /** 按名解析列下标；名字为 null 或未找到 → -1。 */
@@ -498,8 +533,14 @@ public class AggregationHashTable extends RowHashTable implements Slot {
         return spec.outputArrowType();
     }
 
-    /** 已解析的结果列类型；输入尚未到达（如全局空输入）时回退静态口径。 */
+    /**
+     * 结果列类型：<b>规范类型（数据确认）优先</b> —— 表创建时首见页可能全 NULL，之后才被带值页
+     * 确认真实类型，此时本表已持有的数据（全 NULL 状态）与溢出状态列必须跟着升级；
+     * 未观察过的列回退首次解析 / 静态口径。
+     */
     private ArrowType outputType(int si) {
+        ArrowType canon = canonicalTypes != null ? canonicalTypes.apply(inputColumns[si]) : null;
+        if (canon != null) return resultTypeFor(specs[si], canon);
         if (resolvedOutputTypes != null && si < resolvedOutputTypes.length
                 && resolvedOutputTypes[si] != null) {
             return resolvedOutputTypes[si];
@@ -512,6 +553,8 @@ public class AggregationHashTable extends RowHashTable implements Slot {
      * 回退 UTF8。用于 arg_max / arg_min 溢写状态里 orderKey 列的建列。
      */
     private ArrowType orderType(int si) {
+        ArrowType canon = canonicalTypes != null ? canonicalTypes.apply(valueColumns[si]) : null;
+        if (canon != null) return canon;
         if (resolvedValueFields != null && si < resolvedValueFields.length
                 && resolvedValueFields[si] != null) {
             return resolvedValueFields[si].getType();
@@ -529,12 +572,14 @@ public class AggregationHashTable extends RowHashTable implements Slot {
         resolvedOutputTypes = new ArrowType[specs.length];
         resolvedOutputFields = new Field[specs.length];
         resolvedValueFields = new Field[specs.length];
+        resolvedInputFields = new Field[specs.length];
         for (int i = 0; i < specs.length; i++) {
-            Field in = fieldByName(fields, inputColumns[i]);
-            Field val = fieldByName(fields, valueColumns[i]);
+            Field in = applyCanonical(fieldByName(fields, inputColumns[i]));
+            Field val = applyCanonical(fieldByName(fields, valueColumns[i]));
             resolvedOutputTypes[i] = resultTypeFor(specs[i], in == null ? null : in.getType());
             resolvedOutputFields[i] = specs[i].outputField(specs[i].outputColumn(), in, val);
             resolvedValueFields[i] = val;
+            resolvedInputFields[i] = in;
         }
     }
 
@@ -545,11 +590,20 @@ public class AggregationHashTable extends RowHashTable implements Slot {
 
     /**
      * 结果列 Field；输入尚未到达时按静态口径兜底（collect 的兜底元素类型为 Utf8）。
+     *
+     * <p>★已解析但随后列类型被「数据确认」升级（首见页全 NULL 的猜测类型 → 带值页的真实类型）时，
+     * 按规范类型重建 —— 否则内存输出路径仍会按旧猜测建向量（字符串状态写进 Float8 → NFE）。</p>
      */
     private Field outputField(int si) {
         if (resolvedOutputFields != null && si < resolvedOutputFields.length
                 && resolvedOutputFields[si] != null) {
-            return resolvedOutputFields[si];
+            if (canonicalTypes == null || resolvedInputFields == null) return resolvedOutputFields[si];
+            Field in = applyCanonical(resolvedInputFields[si]);
+            Field val = applyCanonical(resolvedValueFields[si]);
+            if (in == resolvedInputFields[si] && val == resolvedValueFields[si]) {
+                return resolvedOutputFields[si];
+            }
+            return specs[si].outputField(specs[si].outputColumn(), in, val);
         }
         return specs[si].outputField(specs[si].outputColumn(), null);
     }
@@ -750,49 +804,94 @@ public class AggregationHashTable extends RowHashTable implements Slot {
         return buildSortedSpillRoot(false);
     }
 
+    /**
+     * 按键排序的溢写根：<b>直接对表内键列排序、结果根一次拷成</b>。
+     *
+     * <p>旧路径先 {@link #buildSpillRoot} 复制整份（键 + 状态列），排序后还要再复制一份，
+     * 一次溢写瞬时持有「表 + 未排序根 + 已排序根」三份数据 —— 两个副本。分配器余量
+     * （{@code DIRECT_LIMIT_HEADROOM}）只覆盖<b>一份</b>拷贝的瞬时翻倍，百万级分组 / 32MB
+     * 输入页把槽位推大后，第二份拷贝直接撞 Arrow 硬上限（线上：VarChar 键列
+     * {@code copyValueSafe} 内 16MB 扩容 OOM）。现在只多一份结果根，峰值降到「表 + 根」。</p>
+     */
+    @SuppressWarnings({"rawtypes", "unchecked"})
     private VectorSchemaRoot buildSortedSpillRoot(boolean includeValueStreamStates) {
-        VectorSchemaRoot unsorted = buildSpillRoot(includeValueStreamStates);
-        int n = unsorted.getRowCount();
+        int n = groupCount;
         AbstractSpillableOperator.checkSpillCancelled();
 
+        // 键列必须先设 valueCount：copyValueSafe / compareRowsAt 按行号读源列时校验 isSet。
+        for (FieldVector kv : keyVectors) {
+            kv.setValueCount(n);
+        }
         // ★比较直接读 Arrow 缓冲（下标排序 + 原始字节/数值比较），**不物化键对象**。
         //   旧实现把每个键取成 Java 对象（变长键 = 每个 new 一个 String）：百万级分组时
         //   一次溢写就凭空造出上百万 String / 装箱，溢出线程的排序阶段被 GC 拖成分钟级；
         //   排序完成前的临时垃圾还会把本来就吃紧的堆再推高一档（2026-11-19 事故）。
         int keyCount = keyColumns.size();
-        FieldVector[] keyVecs = new FieldVector[keyCount];
-        for (int c = 0; c < keyCount; c++) keyVecs[c] = unsorted.getVector(c);
         int[] sortedIdx = new int[n];
         for (int i = 0; i < n; i++) sortedIdx[i] = i;
         sortIndices(sortedIdx, (a, b) -> {
             for (int c = 0; c < keyCount; c++) {
-                int cmp = compareRowsAt(keyVecs[c], a, b);
+                int cmp = compareRowsAt(keyVectors.get(c), a, b);
                 if (cmp != 0) return cmp;
             }
             return 0;
         });
 
-        List<Field> fields = unsorted.getSchema().getFields();
-        List<FieldVector> srcVectors = unsorted.getFieldVectors();
-        List<FieldVector> dstVectors = new ArrayList<>();
+        List<Field> fields = new ArrayList<>(keyCount + 4);
+        List<FieldVector> vectors = new ArrayList<>(keyCount + 4);
 
-        for (int col = 0; col < srcVectors.size(); col++) {
-            FieldVector src = srcVectors.get(col);
-            FieldVector dst = fields.get(col).createVector(allocator);
-            dst.setInitialCapacity(n); dst.allocateNew();
-            TransferPair tp = src.makeTransferPair(dst);
-            for (int r = 0; r < n; r++) {
-                if ((r & 0xFFF) == 0) AbstractSpillableOperator.checkSpillCancelled();
-                tp.copyValueSafe(sortedIdx[r], r);
-            }
-            dst.setValueCount(n);
-            dstVectors.add(dst);
+        // 键列：表内键列按 sortedIdx 拷入结果根（结果根归调用方，表随后整体 close）。
+        List<TransferPair> keyTps = new ArrayList<>(keyCount);
+        for (FieldVector kv : keyVectors) {
+            FieldVector dst = kv.getField().createVector(allocator);
+            dst.setInitialCapacity(n);
+            dst.allocateNew();
+            keyTps.add(kv.makeTransferPair(dst));
+            fields.add(kv.getField());
+            vectors.add(dst);
         }
 
-        // unsorted 的列全是本次新建的副本（buildSpillRoot 不再外借 keyVectors）⇒ 整体关闭即可。
-        unsorted.close();
+        // 状态列：按排序后的分组顺序直接写（不经未排序副本中转）。
+        for (int si = 0; si < specs.length; si++) {
+            AggregateSpillFunction fn = requireSpillFunction(si);
+            String outName = specs[si].outputColumn();
+            if (fn.spillKind() == AggregateSpillFunction.SpillKind.SCALAR) {
+                int cols = fn.spillStateColumns();
+                for (int ci = 0; ci < cols; ci++) {
+                    Field f = fn.spillStateField(ci, outName, outputType(si), orderType(si));
+                    FieldVector vec = createVector(f, allocator);
+                    vec.allocateNew();
+                    for (int r = 0; r < n; r++) {
+                        setVectorValue(vec, r,
+                                fn.spillStateCell(groupStates.get(sortedIdx[r])[si], ci));
+                    }
+                    vec.setValueCount(n);
+                    fields.add(f);
+                    vectors.add(vec);
+                }
+            } else if (includeValueStreamStates) {
+                // 调试 / 探针口径：逐值流规格整组求值成一格（生产路径走独立逐值流）。
+                Field f = outputField(si);
+                FieldVector vec = createVector(f, allocator);
+                vec.allocateNew();
+                AggregateFunction<Object> agg = (AggregateFunction<Object>) aggregates[si];
+                for (int r = 0; r < n; r++) {
+                    setVectorValue(vec, r, agg.evaluate(groupStates.get(sortedIdx[r])[si]));
+                }
+                vec.setValueCount(n);
+                fields.add(f);
+                vectors.add(vec);
+            }
+        }
 
-        return new VectorSchemaRoot(fields, dstVectors, n);
+        for (int r = 0; r < n; r++) {
+            if ((r & 0xFFF) == 0) AbstractSpillableOperator.checkSpillCancelled();
+            for (TransferPair tp : keyTps) tp.copyValueSafe(sortedIdx[r], r);
+        }
+        for (FieldVector dst : vectors) {
+            dst.setValueCount(n);
+        }
+        return new VectorSchemaRoot(fields, vectors, n);
     }
 
     /**

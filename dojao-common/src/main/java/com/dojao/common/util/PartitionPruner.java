@@ -1,6 +1,7 @@
 package com.dojao.common.util;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -14,6 +15,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -40,6 +42,14 @@ import java.util.Set;
  *   <li>{@code 分区列 != 字面量} / {@code 分区列 <> 字面量}（排除值）</li>
  *   <li>{@code 分区列 < <= > >= 字面量}（★按分区列的<b>声明类型</b>比较，见下）</li>
  *   <li>{@code 分区列 BETWEEN 字面量 AND 字面量}（等价于两个范围界的合取）</li>
+ *   <li>{@code 分区列 LIKE '模式'}（<b>仅字符串列</b>；无通配符 = 等值；含 {@code %} / {@code _}
+ *       时按<b>静态前缀</b>转成半开区间 {@code [前缀, 前缀+1)} —— 前缀末字符无法进位则整条放弃，
+ *       保证「落在区间内 ⇔ 匹配前缀」精确成立；模式含 {@code \} 转义语义依赖方言，不猜）</li>
+ *   <li><b>{@code OR} 析取</b>（先于 {@code AND} 识别 —— 合取优先级更高）：每个析取支都给出<b>同一
+ *       分区列</b>的等值 / {@code IN} 时，取<b>并集</b>作为该列约束（{@code (dt='a' AND hour=9) OR
+ *       dt='b'} → {@code dt IN ('a','b')}）。并集是满足值的<b>超集</b> ⇒ 剪枝安全；但超集<b>不等于</b>
+ *       原谓词的成立证明，故 {@link #enforcedConjuncts} 一律不声张含顶层 {@code OR} 的项（见其注释）。
+ *       任一支没有该列的等值 / {@code IN}（范围、{@code !=}、函数、非分区列……）→ 该列不剪</li>
  * </ul>
  *
  * <p><b>★范围谓词必须按声明类型比较，不能一律按字符串比。</b>分区值在 HMS 里都是字符串
@@ -51,9 +61,9 @@ import java.util.Set;
  * {@code string}/{@code varchar}/{@code char} 走字典序。<b>类型未知、或任一侧解析不出来 →
  * 该条范围约束一律「不剪」</b>（保守放行，宁可多扫几个分区）。</p>
  *
- * <p><b>安全铁律：裁剪只许「删」分区，绝不许「留」错分区。</b>认不出的合取项（{@code OR}、
- * {@code LIKE}、函数、列对列比较、非分区列、解析异常……）都<b>只跳过该项</b>，既不报错也不阻断
- * 其它项生效 —— 于是最坏情况只是「少剪一点」（多扫几个分区），永远不会因为解析失误而漏读数据。
+ * <p><b>安全铁律：裁剪只许「删」分区，绝不许「留」错分区。</b>认不出的合取项（函数、列对列比较、
+ * 非分区列、解析异常、形态不全的 {@code OR} / {@code LIKE}……）都<b>只跳过该项</b>，既不报错也不
+ * 阻断其它项生效 —— 于是最坏情况只是「少剪一点」（多扫几个分区），永远不会因为解析失误而漏读数据。
  * 同一分区列出现多处约束时取<b>合取</b>（交集）：{@code dt='a' AND dt='b'} 自然剪成 0 个分区。</p>
  *
  * <p>纯函数、无 I/O，可离线探针验证。</p>
@@ -166,11 +176,13 @@ public final class PartitionPruner {
         // 规范化列名（小写）→ 原始分区列名 / 该列类型的比较器：大小写不敏感比对但不丢原始大小写
         Map<String, String> byNorm = new LinkedHashMap<>();
         Map<String, ValueCmp> cmpByNorm = new LinkedHashMap<>();
+        Set<String> stringCols = new LinkedHashSet<>();
         for (PartitionColumn c : partitionColumns) {
             if (c == null || c.name() == null || c.name().isBlank()) continue;
             String norm = normalizeIdent(c.name());
             byNorm.putIfAbsent(norm, c.name());
             cmpByNorm.putIfAbsent(norm, comparatorFor(c.type()));
+            if (isStringType(c.type())) stringCols.add(norm);
         }
 
         Map<String, Builder> acc = new LinkedHashMap<>();
@@ -180,6 +192,13 @@ public final class PartitionPruner {
         while (!work.isEmpty()) {
             String cur = stripOuterParens(work.poll().trim());
             if (cur.isEmpty()) continue;
+            // ★OR 必须最先识别（AND 优先级高于 OR）：`dt BETWEEN 'a' AND 'b' OR dt='c'` 若先按
+            // BETWEEN / AND 处理，会把 [a,b] 当成合取约束、误剪 dt='c' 分区（静默丢数据）。
+            List<String> orParts = splitOnTopLevelOr(cur);
+            if (orParts.size() > 1) {
+                merge(acc, byNorm, cmpByNorm, orUnionTerms(orParts, partitionColumns));
+                continue;
+            }
             // ★BETWEEN 的 AND 属于语法本身，必须先于「按顶层 AND 切分」识别，否则会被切成两半。
             Between between = parseBetween(cur);
             if (between != null) {
@@ -193,7 +212,7 @@ public final class PartitionPruner {
                 for (String p : parts) work.add(p);
                 continue;
             }
-            merge(acc, byNorm, cmpByNorm, parseConstraint(cur));
+            merge(acc, byNorm, cmpByNorm, parseConstraint(cur, stringCols));
         }
         for (Map.Entry<String, Builder> e : acc.entrySet()) {
             out.put(e.getKey(), e.getValue().build());
@@ -250,7 +269,9 @@ public final class PartitionPruner {
      * <ol>
      *   <li><b>分区清单非空</b> —— 兑现的前提是「确实按这些分区裁剪过」。HMS 未登记分区（连接器回退
      *       扫表根目录，等于没裁）时清单为空，绝不能丢谓词；</li>
-     *   <li>该合取项只落在<b>恰好一个</b>分区列上（多列项如 {@code dt='a' AND hour=9} 各自成项）；</li>
+     *   <li>该合取项只落在<b>恰好一个</b>分区列上（多列项如 {@code dt='a' AND hour=9} 各自成项），
+     *       且<b>不含顶层 {@code OR}</b> —— OR 推导出的是超集「能在哪个分区里」，不是「分区内每行都满足」
+     *       的证明（反例见实现处注释）；</li>
      *   <li>该合取项对<b>每一个</b>保留分区的取值都 {@link ColumnConstraint#enforcedFor 确定成立}。</li>
      * </ol>
      *
@@ -281,6 +302,11 @@ public final class PartitionPruner {
         List<String> enforced = new ArrayList<>();
         for (String conj : conjuncts) {
             if (conj == null || conj.isBlank()) continue;
+            // ★含顶层 OR 的项一律不声张：extract 对 OR 产出的是「各支并集 = 满足值的超集」，
+            //   不是「该分区值必然满足原谓词」的证明。反例：(dt IN ('a','c') AND x>1) OR dt='b'
+            //   在 dt='c' 分区上并集为 {a,b,c} 全员通过，但 x<=1 的行其实不满足该 OR —— 剔除
+            //   引擎求值会让这些行静默漏出去。
+            if (splitOnTopLevelOr(stripOuterParens(conj.trim())).size() > 1) continue;
             Map<String, ColumnConstraint> own = extract(conj, partitionColumns);
             if (own.size() != 1) continue;                                   // 非「单一分区列」项 → 不兑现
             String colNorm = normalizeIdent(own.keySet().iterator().next());
@@ -297,6 +323,97 @@ public final class PartitionPruner {
         }
         return enforced;
     }
+
+    // ============================================================================
+    // 整数列的谓词推断区间（JDBC 并行扫描分片收窄用）
+    // ============================================================================
+
+    /**
+     * 从过滤表达式推断<b>整数列</b>的可能取值区间 —— 给「按整型列范围均分」的并行扫描
+     * （SPI {@code splitRangePartitions}）做<b>谓词收窄</b>：{@code WHERE id BETWEEN 1000 AND 2000}
+     * 不再按全表 [min, max] 均分，而是只在 [1000, 2000] 内切；等值缩成单值；域外分片直接不切。
+     *
+     * <p><b>契约：返回区间必须是「可能命中行」的超集（只许宽、不许窄）</b> —— 调用方拿它裁分片
+     * 边界，裁窄就是静默丢数据。因此：</p>
+     * <ul>
+     *   <li>等值 / {@code IN}（含顶层 {@code OR} 析取并集）取允许值的最小 / 最大；</li>
+     *   <li>{@code < <= > >=} / {@code BETWEEN} 按<b>整数边界</b>取整：{@code < 5.5} → ≤5，
+     *       {@code > 5.5} → ≥6，{@code >= 5.5} → ≥6，{@code <= 5.5} → ≤5；</li>
+     *   <li>{@code !=} 无法用区间表达 → 忽略（区间更宽 = 安全）；认不出的合取项同理；</li>
+     *   <li>任一允许值解析不出（{@code IN ('a','5')}）→ 整体放弃（{@link Optional#empty()}）；</li>
+     *   <li>允许值集为空 / 界自相矛盾（{@code id=1 AND id=2}、{@code id>10 AND id<5}）→
+     *       返回 {@code lo > hi} 的矛盾区间，调用方可据此生成一个必然 0 行的分片。</li>
+     * </ul>
+     *
+     * <p>推断不出（无约束 / 只有 {@code !=}）→ {@link Optional#empty()}（不收窄）。列按
+     * {@code bigint} 声明类型解析 —— 调用方只在整型列上使用本方法。</p>
+     */
+    public static Optional<long[]> numericRange(String filter, String column) {
+        if (filter == null || filter.isBlank() || column == null || column.isBlank()) {
+            return Optional.empty();
+        }
+        Map<String, ColumnConstraint> cs = extract(filter, List.of(new PartitionColumn(column, "bigint")));
+        ColumnConstraint c = cs.isEmpty() ? null : cs.values().iterator().next();
+        if (c == null) return Optional.empty();
+        BigDecimal lo = null;
+        BigDecimal hi = null;
+        if (c.allowed != null) {
+            if (c.allowed.isEmpty()) {
+                return Optional.of(new long[]{Long.MAX_VALUE, Long.MIN_VALUE});
+            }
+            for (String v : c.allowed) {
+                BigDecimal d = parseDecimal(v);
+                if (d == null) return Optional.empty();       // 有解析不出的允许值 → 不敢收窄
+                if (lo == null || d.compareTo(lo) < 0) lo = d;
+                if (hi == null || d.compareTo(hi) > 0) hi = d;
+            }
+        }
+        for (Bound b : c.bounds) {
+            BigDecimal lit = parseDecimal(b.literal());
+            if (lit == null) continue;                        // 界解析不出 → 当作没有该界（更宽 = 安全）
+            switch (b.op()) {
+                case LT -> hi = min(hi, lit.setScale(0, RoundingMode.CEILING).subtract(BigDecimal.ONE));
+                case LE -> hi = min(hi, lit.setScale(0, RoundingMode.FLOOR));
+                case GT -> lo = max(lo, lit.setScale(0, RoundingMode.FLOOR).add(BigDecimal.ONE));
+                case GE -> lo = max(lo, lit.setScale(0, RoundingMode.CEILING));
+            }
+        }
+        if (lo == null && hi == null) return Optional.empty(); // 只有 != 之类 → 无法用区间收窄
+        long low = lo == null ? Long.MIN_VALUE : clampToLong(lo, RoundingMode.CEILING);
+        long high = hi == null ? Long.MAX_VALUE : clampToLong(hi, RoundingMode.FLOOR);
+        return Optional.of(new long[]{low, high});
+    }
+
+    private static BigDecimal parseDecimal(String s) {
+        try {
+            return new BigDecimal(s.trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static BigDecimal min(BigDecimal a, BigDecimal b) {
+        if (a == null) return b;
+        if (b == null) return a;
+        return a.compareTo(b) <= 0 ? a : b;
+    }
+
+    private static BigDecimal max(BigDecimal a, BigDecimal b) {
+        if (a == null) return b;
+        if (b == null) return a;
+        return a.compareTo(b) >= 0 ? a : b;
+    }
+
+    /** 取整后转 long；超出 long 范围钳到边界（钳宽 = 安全，只会多扫）。 */
+    private static long clampToLong(BigDecimal d, RoundingMode mode) {
+        BigDecimal v = d.setScale(0, mode);
+        if (v.compareTo(BD_LONG_MIN) < 0) return Long.MIN_VALUE;
+        if (v.compareTo(BD_LONG_MAX) > 0) return Long.MAX_VALUE;
+        return v.longValueExact();
+    }
+
+    private static final BigDecimal BD_LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE);
+    private static final BigDecimal BD_LONG_MAX = BigDecimal.valueOf(Long.MAX_VALUE);
 
     /** 从「分区列名 → 值」里按规范化列名取值（大小写不敏感）；给不出该列的值 → {@code null}（= 拿不准）。 */
     private static String valueFor(Map<String, String> values, String normColumn) {
@@ -355,6 +472,40 @@ public final class PartitionPruner {
             if (orig == null) continue;               // 非分区列 → 忽略（不影响其它分区约束）
             acc.computeIfAbsent(orig, k -> new Builder(cmpByNorm.get(norm))).add(t);
         }
+    }
+
+    /**
+     * {@code OR} 析取 → 各分区列的<b>允许值并集</b>。仅当<b>每个</b>析取支都解析出同一分区列的
+     * 等值 / {@code IN} 约束时才为该列产出并集项（{@link Term#eq}）—— 并集是满足值的超集，
+     * 剪掉「取值 ∉ 并集」的分区绝不误剪；任一支缺该列的等值 / {@code IN}（范围 / {@code !=} /
+     * 函数 / 非分区列……）→ 该列无从推导 → 不剪（宁可多扫）。
+     *
+     * <p>析取支内可能出现嵌套的 {@code AND} / {@code OR} / {@code BETWEEN}：直接递归回
+     * {@link #extract}，与合取口径天然一致（支内的合并约束仍是该支的必要条件）。</p>
+     */
+    private static List<Term> orUnionTerms(List<String> disjuncts, List<PartitionColumn> partitionColumns) {
+        List<Map<String, ColumnConstraint>> per = new ArrayList<>(disjuncts.size());
+        for (String d : disjuncts) {
+            Map<String, ColumnConstraint> m = extract(d, partitionColumns);
+            if (m.isEmpty()) return List.of();        // 该支推不出任何分区约束 → 所有列一律不剪
+            per.add(m);
+        }
+        List<Term> terms = new ArrayList<>();
+        // 候选列取自第一支（其余支缺该列会被下面的检查否决）；键为分区列原始大小写，各支一致。
+        for (String col : per.get(0).keySet()) {
+            Set<String> union = new LinkedHashSet<>();
+            boolean ok = true;
+            for (Map<String, ColumnConstraint> m : per) {
+                ColumnConstraint c = m.get(col);
+                if (c == null || c.allowedValues() == null) {
+                    ok = false;                       // 该支在此列上没有等值/IN 集合 → 不可并
+                    break;
+                }
+                union.addAll(c.allowedValues());
+            }
+            if (ok) terms.add(Term.eq(col, union));
+        }
+        return terms;
     }
 
     /**
@@ -426,8 +577,8 @@ public final class PartitionPruner {
     private record Lit(String value, int end) {
     }
 
-    /** 单条比较：{@code =} / {@code != <>} / {@code < <= > >=} / {@code IN (…)}；认不出返回空。 */
-    private static List<Term> parseConstraint(String raw) {
+    /** 单条比较：{@code =} / {@code != <>} / {@code < <= > >=} / {@code IN (…)} / {@code LIKE …}；认不出返回空。 */
+    private static List<Term> parseConstraint(String raw, Set<String> stringCols) {
         String s = stripOuterParens(raw.trim());
         if (s.isEmpty()) return List.of();
 
@@ -455,7 +606,51 @@ public final class PartitionPruner {
             Set<String> vals = parseInList(s.substring(inPos + 2).trim());
             return vals == null ? List.of() : List.of(Term.eq(col, vals));
         }
-        return List.of();
+        return parseLike(s, stringCols);
+    }
+
+    /**
+     * {@code 分区列 LIKE '模式'} → 等值（无通配符）或静态前缀的半开区间 {@code [前缀, 前缀+1)}。
+     *
+     * <p>{@code [P, P')}（{@code P'} = {@code P} 的末字符进位）恰好等于「以 {@code P} 开头的全部
+     * 字符串」：任何按字典序比较的字符串要么以 {@code P} 开头（必然落在区间内），要么在首个不同
+     * 位置就已越界。区间因此是匹配集的<b>精确</b>刻画（不是超集）—— 兑现判定可以直接依赖它。</p>
+     *
+     * <p><b>★只对字符串列生效</b>（{@code string}/{@code varchar}/{@code char}）：前缀区间成立
+     * 的前提是<b>字符串序</b>比较分区值。数值列的区间会按数值比 —— {@code hour LIKE '1%'} 推出
+     * 数值区间 {@code [1,2)} 会剪掉 "10"…"19"（它们以 '1' 开头），那是静默丢数据；日期列的前缀
+     * 根本不是合法日期，比较器给不出结果。两类都整条放弃（不剪）。</p>
+     *
+     * <p>保守放弃（返回空）：非字符串列、前导通配符（无静态前缀）、前缀末字符无法进位
+     * （{@link Character#MAX_VALUE} / 代理项）、模式含 {@code \}（转义语义依赖方言）。
+     * {@code NOT LIKE} 的左操作数不是一个列引用，自然落空。</p>
+     */
+    private static List<Term> parseLike(String s, Set<String> stringCols) {
+        int at = indexOfTopLevelKeyword(s, "like");
+        if (at <= 0) return List.of();
+        String col = parseColumnRef(s.substring(0, at));
+        if (col == null) return List.of();                 // `col NOT LIKE …` 等形态在这里落空
+        if (!stringCols.contains(normalizeIdent(col))) return List.of();   // 见上：前缀区间只在字符串序下成立
+        String pattern = parseLiteral(s.substring(at + "like".length()));
+        if (pattern == null) return List.of();
+        if (pattern.indexOf('\\') >= 0) return List.of();  // 转义在各方言语义不一 → 不猜
+        int wild = -1;
+        for (int i = 0; i < pattern.length(); i++) {
+            char c = pattern.charAt(i);
+            if (c == '%' || c == '_') {
+                wild = i;
+                break;
+            }
+        }
+        if (wild < 0) {
+            return List.of(Term.eq(col, Set.of(pattern))); // 无通配符 = 等值
+        }
+        if (wild == 0) return List.of();                   // 前导通配 → 无静态前缀
+        String prefix = pattern.substring(0, wild);
+        char last = prefix.charAt(prefix.length() - 1);
+        if (last == Character.MAX_VALUE || Character.isSurrogate(last)) return List.of();   // 末字符无法进位 → 无上界
+        String upper = prefix.substring(0, prefix.length() - 1) + (char) (last + 1);
+        return List.of(Term.range(col, Op.GE, prefix), Term.range(col, Op.LT, upper));
     }
 
     /** 解析 {@code ( lit, lit, … )}；右括号后仅允许空白，否则返回 null。 */
@@ -498,6 +693,15 @@ public final class PartitionPruner {
             case "timestamp" -> PartitionPruner::compareTimestamp;
             default -> null;
         };
+    }
+
+    /** 声明类型是否字符串族 —— LIKE 前缀区间只在字符串序（字典序）下成立。 */
+    private static boolean isStringType(String type) {
+        if (type == null || type.isBlank()) return false;
+        String t = type.trim().toLowerCase(Locale.ROOT);
+        int paren = t.indexOf('(');
+        if (paren > 0) t = t.substring(0, paren).trim();
+        return t.equals("string") || t.equals("varchar") || t.equals("char");
     }
 
     /** 数值型分区列：两侧都解析成 {@link BigDecimal} 才比（解析不出 → null = 不剪）。 */
@@ -742,6 +946,48 @@ public final class PartitionPruner {
     }
 
     private record OpHit(int at, String op) {
+    }
+
+    /** 从 {@code from} 起的第一个顶层 {@code OR}（词边界）；找不到返回 -1。 */
+    private static int indexOfTopLevelOr(String s, int from) {
+        int depth = 0;
+        int i = from;
+        int n = s.length();
+        while (i < n) {
+            char c = s.charAt(i);
+            if (c == '\'') {
+                i = skipQuoted(s, i, '\'');
+                continue;
+            }
+            if (c == '"' || c == '`') {
+                i = skipQuoted(s, i, c);
+                continue;
+            }
+            if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                if (depth > 0) depth--;
+            } else if (depth == 0 && matchesKeyword(s, i, "or")) {
+                return i;
+            }
+            i++;
+        }
+        return -1;
+    }
+
+    /** 按顶层 OR 切分（不切引号 / 括号内）；无顶层 OR → 单元素列表。 */
+    private static List<String> splitOnTopLevelOr(String s) {
+        List<String> parts = new ArrayList<>();
+        int start = 0;
+        while (true) {
+            int at = indexOfTopLevelOr(s, start);
+            if (at < 0) {
+                parts.add(s.substring(start));
+                return parts;
+            }
+            parts.add(s.substring(start, at));
+            start = at + 2;
+        }
     }
 
     /** 从 {@code from} 起的第一个顶层 {@code AND}（词边界）；找不到返回 -1。 */

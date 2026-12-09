@@ -1,15 +1,20 @@
-// ==================== 新建 Catalog 向导 ====================
-// 入口：左侧「Catalog 浏览」标题的 ＋（#catalog-create-btn，见 index.html）。
+// ==================== 新建 / 更新 Catalog 向导 ====================
+// 入口：左侧「Catalog 浏览」标题的 ＋（#catalog-create-btn，见 index.html）新建；
+//       目录树 catalog 节点右键「编辑 Catalog」（catalog.js）更新。
 // 流程：GET /api/connectors 拉连接器卡片 → 点卡片显示表单 → 测试连接 / 创建。
-// 创建由后端拼出并执行 CREATE CATALOG（见 DojaoUiApp.createCatalog），前端只负责填表。
-// 字段完全来自服务端 describeProperties()，这里不维护第二份连接器配置清单。
+// 更新复用同一套表单：名称与类型锁定，属性由 GET /api/catalog/{name} 预填，
+// 保存走 PUT 同路径（引擎没有 ALTER CATALOG，后端做「先探针、通过后重注册」，见
+// DojaoUiApp.updateCatalog）。字段完全来自服务端 describeProperties()，
+// 这里不维护第二份连接器配置清单。
 
 var ccWizard = {
     connectors: null,   // 连接器描述缓存（服务启动后连接器清单不常变）
     failures: null,     // 加载失败的连接器 jar / 原因
     selected: null,     // 当前选中的连接器描述
     busy: false,        // 正在测试 / 创建：期间禁止关闭、返回、重复点击
-    escBound: false
+    escBound: false,
+    mode: 'create',     // 'create' | 'edit'
+    editName: null      // edit 模式下的 catalog 名（锁定，不随表单）
 };
 
 // 卡片 logo：使用 public/img/connectors/ 下的官方 logo；未知类型用通用「插头」图标。
@@ -38,17 +43,82 @@ var CC_LOGO_FALLBACK = '<svg viewBox="0 0 48 48" aria-hidden="true">'
 function openCatalogCreateDialog() {
     var overlay = document.getElementById('catalog-create-overlay');
     if (!overlay) return;
+    ccWizard.mode = 'create';
+    ccWizard.editName = null;
+    ccWizard.busy = false;
     overlay.classList.add('show');
     overlay.setAttribute('aria-hidden', 'false');
-    if (!ccWizard.escBound) {
-        document.addEventListener('keydown', function (e) {
-            if (e.key === 'Escape' && overlay.classList.contains('show') && !ccWizard.busy) {
-                closeCatalogCreate();
-            }
-        });
-        ccWizard.escBound = true;
-    }
+    ccBindEsc(overlay);
     ccShowCards();
+}
+
+/**
+ * 打开「更新 Catalog」弹窗（目录树右键「编辑 Catalog」）。
+ *
+ * <p>复用新建向导的弹窗 / 表单 / 测试连接：名称与类型锁定，属性由
+ * {@code GET /api/catalog/{name}} 预填；保存走 {@code PUT /api/catalog/{name}}，
+ * 后端先做连接探针、通过后才更新注册（失败则旧配置原样保留）。</p>
+ */
+function openCatalogEditDialog(name) {
+    var overlay = document.getElementById('catalog-create-overlay');
+    if (!overlay) return;
+    ccWizard.mode = 'edit';
+    ccWizard.editName = name;
+    ccWizard.selected = null;
+    ccWizard.busy = false;
+    overlay.classList.add('show');
+    overlay.setAttribute('aria-hidden', 'false');
+    ccBindEsc(overlay);
+
+    document.getElementById('cc-back').classList.add('hidden');
+    document.getElementById('cc-title').textContent = '更新 Catalog';
+    document.getElementById('cc-sub').textContent = name;
+    ccSetSubmitLabel('保存');
+    ccSetStatus('', '');
+    ccSetButtons(false);
+
+    var body = document.getElementById('cc-body');
+    body.innerHTML = '<div class="cc-loading">加载 Catalog 配置…</div>';
+    Promise.all([ccLoadConnectors(), httpGet('/api/catalog/' + encodeURIComponent(name))])
+        .then(function (res) {
+            // 加载期间用户可能已关闭 / 切到别的 catalog：过期响应直接丢
+            if (ccWizard.mode !== 'edit' || ccWizard.editName !== name) return;
+            var def = res[1] || {};
+            var chosen = null;
+            (ccWizard.connectors || []).forEach(function (c) {
+                if (c.type === def.type) chosen = c;
+            });
+            if (!chosen) {
+                body.innerHTML = '<div class="cc-error">连接器类型不可用：' + esc(def.type || '')
+                    + '。请确认对应连接器 jar 已加载后重试。</div>';
+                return;
+            }
+            ccWizard.selected = chosen;
+            document.getElementById('cc-title').textContent = '更新 ' + chosen.displayName + ' Catalog';
+            document.getElementById('cc-sub').textContent = name + ' · ' + chosen.description;
+            ccRenderForm(chosen, {
+                name: name,
+                values: def.values || {},
+                readonlyName: true,
+                edit: true
+            });
+            ccSetButtons(true);
+        })
+        .catch(function (err) {
+            body.innerHTML = '<div class="cc-error">加载 Catalog 配置失败：'
+                + esc(oneLine(err && err.message ? err.message : err, 200)) + '</div>';
+        });
+}
+
+/** Esc 关闭绑定（创建 / 编辑共用，只绑一次）。 */
+function ccBindEsc(overlay) {
+    if (ccWizard.escBound) return;
+    document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && overlay.classList.contains('show') && !ccWizard.busy) {
+            closeCatalogCreate();
+        }
+    });
+    ccWizard.escBound = true;
 }
 
 /** 关闭向导（测试 / 创建进行中不允许关，避免用户误以为已中止）。 */
@@ -59,6 +129,9 @@ function closeCatalogCreate() {
     overlay.classList.remove('show');
     overlay.setAttribute('aria-hidden', 'true');
     ccWizard.selected = null;
+    ccWizard.mode = 'create';
+    ccWizard.editName = null;
+    ccSetSubmitLabel('创建');
     ccSetStatus('', '');
 }
 
@@ -67,9 +140,9 @@ function catalogCreateBackdrop(e) {
     if (e.target === document.getElementById('catalog-create-overlay')) closeCatalogCreate();
 }
 
-/** 表单页「←」：回到连接器卡片列表。 */
+/** 表单页「←」：回到连接器卡片列表（更新模式没有卡片页，无返回）。 */
 function catalogCreateBack() {
-    if (ccWizard.busy) return;
+    if (ccWizard.busy || ccWizard.mode === 'edit') return;
     ccShowCards();
 }
 
@@ -77,26 +150,35 @@ function catalogCreateBack() {
 
 function ccShowCards() {
     ccWizard.selected = null;
+    ccWizard.mode = 'create';
+    ccWizard.editName = null;
     document.getElementById('cc-back').classList.add('hidden');
     document.getElementById('cc-title').textContent = '新建 Catalog';
     document.getElementById('cc-sub').textContent = '选择要连接的数据库类型';
+    ccSetSubmitLabel('创建');
     ccSetStatus('', '');
     ccSetButtons(false);
 
     var body = document.getElementById('cc-body');
     if (!ccWizard.connectors) {
         body.innerHTML = '<div class="cc-loading">加载连接器…</div>';
-        httpGet('/api/connectors').then(function (d) {
-            ccWizard.connectors = (d && d.connectors) || [];
-            ccWizard.failures = (d && d.failures) || {};
-            ccRenderCards();
-        }).catch(function (err) {
+        ccLoadConnectors().then(ccRenderCards).catch(function (err) {
             body.innerHTML = '<div class="cc-error">连接器清单加载失败：'
                 + esc(oneLine(err && err.message ? err.message : err, 200)) + '</div>';
         });
         return;
     }
     ccRenderCards();
+}
+
+/** 拉连接器清单（只拉一次，进程内缓存；新建与编辑共用）。 */
+function ccLoadConnectors() {
+    if (ccWizard.connectors) return Promise.resolve(ccWizard.connectors);
+    return httpGet('/api/connectors').then(function (d) {
+        ccWizard.connectors = (d && d.connectors) || [];
+        ccWizard.failures = (d && d.failures) || {};
+        return ccWizard.connectors;
+    });
 }
 
 function ccRenderCards() {
@@ -165,7 +247,17 @@ function catalogCreateSelect(type) {
     ccSetButtons(true);
 }
 
-function ccRenderForm(c) {
+/**
+ * 渲染连接器表单。
+ *
+ * @param {Object} c 连接器描述
+ * @param {Object=} opts 更新模式选项：
+ *        {@code name} 预填名称；{@code values} 字段完整键 → 当前值；
+ *        {@code readonlyName} 名称锁定；{@code edit} 底栏改「保存」语义
+ */
+function ccRenderForm(c, opts) {
+    opts = opts || {};
+    var prefill = opts.values || {};
     var html = '<div class="cc-form">'
         + '<div class="cc-form-head">'
         + '<span class="cc-form-logo">' + ccLogoFor(c.type) + '</span>'
@@ -175,23 +267,49 @@ function ccRenderForm(c) {
 
     html += ccFieldHtml({
         key: '__name', label: 'Catalog 名称', required: true, secret: false, kind: 'text',
-        defaultValue: '', placeholder: '例如 mysql_prod',
-        help: '唯一标识，只能包含字母、数字、下划线，且不能以数字开头'
+        defaultValue: opts.name || '', placeholder: '例如 mysql_prod',
+        help: opts.readonlyName
+            ? '名称是唯一标识，更新时不可修改'
+            : '唯一标识，只能包含字母、数字、下划线，且不能以数字开头'
     }, -1, 'cc-name');
 
     var fields = c.fields || [];
-    fields.forEach(function (f, i) { html += ccFieldHtml(f, i, 'cc-f-' + i); });
+    fields.forEach(function (f, i) {
+        var field = f;
+        if (prefill[f.key] !== undefined && prefill[f.key] !== null) {
+            field = ccWithDefault(f, prefill[f.key]);
+        }
+        html += ccFieldHtml(field, i, 'cc-f-' + i);
+    });
     if (!fields.length) {
-        html += '<div class="cc-note">该连接器没有声明额外属性，填好名称即可创建。</div>';
+        html += '<div class="cc-note">该连接器没有声明额外属性'
+            + (opts.edit ? '，保存后按现有配置重新注册。' : '，填好名称即可创建。') + '</div>';
     }
 
-    html += '<div class="cc-foot-hint">创建时后台执行：'
-        + '<code>CREATE CATALOG … USING ' + esc(c.type) + ' WITH (…)</code></div>'
-        + '</div>';
+    if (opts.edit) {
+        html += '<div class="cc-foot-hint">保存时先做连接探针：通过后更新注册，'
+            + '<b>不删除数据源中的任何数据</b>，连接器类型保持不变。</div>';
+    } else {
+        html += '<div class="cc-foot-hint">创建时后台执行：'
+            + '<code>CREATE CATALOG … USING ' + esc(c.type) + ' WITH (…)</code></div>';
+    }
+    html += '</div>';
     document.getElementById('cc-body').innerHTML = html;
 
+    if (opts.readonlyName) {
+        var nameEl = document.getElementById('cc-name');
+        if (nameEl) { nameEl.readOnly = true; nameEl.classList.add('cc-input-readonly'); }
+    }
     var first = document.getElementById('cc-name');
-    if (first) first.focus();
+    if (first && !opts.readonlyName) first.focus();
+}
+
+/** 复制一个字段描述并替换默认值（预填当前配置；不污染缓存的连接器描述）。 */
+function ccWithDefault(f, value) {
+    var copy = {};
+    Object.keys(f).forEach(function (k) { copy[k] = f[k]; });
+    copy.defaultValue = value == null ? '' : String(value);
+    return copy;
 }
 
 /**
@@ -312,16 +430,22 @@ function catalogCreateSubmit() {
     var form = ccValidateForm(true);
     if (!form) return;
 
-    var type = ccWizard.selected.type;
-    ccSetBusy(true, '正在执行 CREATE CATALOG…');
-    httpPost('/api/catalog', { name: form.name, type: type, values: form.values })
+    var edit = ccWizard.mode === 'edit';
+    var name = edit ? ccWizard.editName : form.name;
+    ccSetBusy(true, edit ? '正在保存…' : '正在执行 CREATE CATALOG…');
+    var request = edit
+        ? httpPut('/api/catalog/' + encodeURIComponent(name), { values: form.values })
+        : httpPost('/api/catalog', {
+            name: form.name, type: ccWizard.selected.type, values: form.values
+        });
+    request
         .then(function (r) {
             ccWizard.busy = false;
             ccSetButtons(true);
-            ccSetStatus('ok', (r && r.message) || '创建成功');
-            showToast('Catalog ' + form.name + ' 创建成功');
+            ccSetStatus('ok', (r && r.message) || (edit ? '保存成功' : '创建成功'));
+            showToast('Catalog ' + name + (edit ? ' 已更新' : ' 创建成功'));
             refreshCatalogTree();
-            // 留一小会儿让用户看到「创建成功」，再收起对话框
+            // 留一小会儿让用户看到结果，再收起对话框
             setTimeout(function () {
                 ccWizard.selected = null;
                 closeCatalogCreate();
@@ -350,6 +474,12 @@ function ccSetButtons(enabled) {
     var create = document.getElementById('cc-create');
     if (test) test.disabled = !enabled;
     if (create) create.disabled = !enabled;
+}
+
+/** 底栏主按钮文案：新建 = 创建，更新 = 保存。 */
+function ccSetSubmitLabel(label) {
+    var btn = document.getElementById('cc-create');
+    if (btn) btn.textContent = label;
 }
 
 function ccSetBusy(busy, message) {

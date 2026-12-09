@@ -200,40 +200,7 @@ public interface DataSourceMetaService {
         return -1L;
     }
 
-    /**
-     * <b>解压膨胀系数</b> —— {@link #getTableStats} 报出的 {@code byteSize} 换算到「join build 侧驻留内存」
-     * 时的乘数。
-     *
-     * <p>为什么需要它：{@code byteSize} 是<b>物理存储量</b>（对文件型数据源 = 压缩后的文件长度），而 join 的
-     * build 侧在内存里是<b>解压后的</b> Arrow 列式向量，两者不是一个量。压缩比高的数据源（ORC / Parquet +
-     * SNAPPY 常达 3~5 倍）若不换算，引擎会按「压缩后」的小体积把大表误判成中表，进而在运行时撞内存上限
-     * （{@code HashJoinOperator} 超预算直接 fail-fast，不静默降级）。</p>
-     *
-     * <p><b>默认 {@code 1.0}</b>（不膨胀）：JDBC 系（MySQL / PostgreSQL）报的是数据库内部页/数据文件长度，
-     * 与解压后内存量级接近，保持默认即可。文件型数据源（Hive 等）应覆写为实测系数。</p>
-     *
-     * <p>该系数<b>只影响 join 算法选型</b>（见 {@code com.dojao.core.resource.JoinDecider}），不影响正确性：
-     * 估高了最多多走一次可溢写的排序归并，估低了才可能撞内存。</p>
-     *
-     * @return ≥ 1.0 的乘数；无压缩特性的数据源保持默认 1.0
-     */
-    default double joinSizeExpandRatio() {
-        return 1.0;
-    }
-
-    /**
-     * <b>解压膨胀系数（表级）</b> —— 与 {@link #joinSizeExpandRatio()} 同义，但按<b>具体表</b>给值：
-     * 同一连接器下不同表的「存储格式 + 压缩算法」可能不同（如 ORC+Snappy 与 ORC+Zlib），压缩比差很多。
-     *
-     * <p>文件型数据源（Hive 等）应覆写本方法，按表的压缩特性查系数；JDBC 系数据源用默认实现即可
-     * （委托给无参版本，保持「不膨胀」）。</p>
-     *
-     * <p>该系数<b>只影响 join 算法选型</b>，不影响正确性：估高了最多多走一次可溢写的排序归并，
-     * 估低了才可能撞内存。</p>
-     *
-     * @return ≥ 1.0 的乘数；默认委托 {@link #joinSizeExpandRatio()}（向后兼容，老连接器不感知表级差异）
-     */
-    default double joinSizeExpandRatio(String catalog, String schema, String table) {
-        return joinSizeExpandRatio();
-    }
+    // 解压膨胀系数（join build 侧体积估算，亦称 jdbc_size_estimator）不在此接口定义：
+    // 它是 DojaoConnector 上的「强制实现」抽象方法，详见
+    // DojaoConnector#joinSizeExpandRatio(String, String, String)。
 }

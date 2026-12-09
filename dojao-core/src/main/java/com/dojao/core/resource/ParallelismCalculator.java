@@ -27,7 +27,10 @@ import java.util.List;
  * 取 Sum 则会让 join 两侧各开一份线程、总线程数翻倍。</p>
  *
  * <ul>
- *   <li>全部元数据无法探查：回退 {@code query.default.parallelism}；</li>
+ *   <li><b>未知表</b>（探查失败 / 体积未知）按 {@code query.default.parallelism} 计入并参与取 Max ——
+ *       「已知小表 + 未知大表」混合时并行度至少是 fallback，<b>不会被已知小表拉到 1</b>。
+ *       2026-12-09 事故：大表体积探不到 ⇒ 并行度塌缩为 1 ⇒ 5 个 join + 唯一聚合 consumer 全挤进
+ *       单 Worker，共享根（4.20GB）被吃满后 Arrow OOM；全部未知时结果即该 fallback；</li>
  *   <li>{@code maxParallelism} = 每 query 硬上限（{@code ParallelismBudget.perQueryMax()}：
  *       配置了 {@code system.query.max.parallelism} 用用户值，否则 = 集群容量 / worker 数）。</li>
  * </ul>
@@ -74,15 +77,11 @@ public final class ParallelismCalculator {
             try {
                 stats = resolver != null ? resolver.resolve(table) : null;
             } catch (Exception ignored) {
-                stats = null;   // 探查失败 → 该表未知，跳过；其余已知表取最大
+                stats = null;   // 探查失败 → 该表按未知处理
             }
             int p = perTableParallelism(stats, clusterCapacity);
-            if (p > 0) {
-                perTable.add(p);
-            }
-        }
-        if (perTable.isEmpty()) {
-            return fallback;   // 全部未知 → 默认
+            // 未知表按 fallback 计：已知小表（p=1）不能把未知大表拖成单 Worker 执行。
+            perTable.add(p > 0 ? p : fallback);
         }
         int max = 1;
         for (int p : perTable) {
@@ -99,7 +98,7 @@ public final class ParallelismCalculator {
      *       → <b>直接采信</b>，这是在按「数据实际长什么样」定并行度；</li>
      *   <li>没报（JDBC 系，-1）→ {@code ceil(byteSize / bytesPerSlot)}（体积未知再退行数）——
      *       按「数据有多大」估，只是个粗糙替代品；</li>
-     *   <li>全未知 → 0（由调用方跳过该表）。</li>
+     *   <li>全未知 → 0（由调用方按 {@code query.default.parallelism} 计）。</li>
      * </ol>
      * 结果再按集群容量封顶。
      */

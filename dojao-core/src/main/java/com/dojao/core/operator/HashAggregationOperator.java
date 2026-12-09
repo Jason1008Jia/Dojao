@@ -91,6 +91,13 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
     private final boolean[] collectSpecFlag;
     private final boolean collectSpillMode;
 
+    /**
+     * 聚合输入列「数据确认」规范类型台账：全 NULL 首见页的类型只是猜测，带值页确认后升级；
+     * 已确认类型之间无法无损合并 → 响亮失败。Phase 2 输出列 / 归并压缩中间文件都以它为准，
+     * 不再信任「首个溢写文件」的状态列类型。
+     */
+    private final InputTypeCanonicalizer inputTypes = new InputTypeCanonicalizer();
+
     /** 去重流归并的最大并行路数（与 Window 的 MAX_MERGE_K 同口径）。 */
     private static final int MAX_DISTINCT_MERGE_K = 16;
 
@@ -186,6 +193,40 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
     /** 聚合定义（供 Planner 列裁剪推算子节点需求：输入列必须保留）。 */
     public List<AggregationSpec> getAggregations() { return aggregations; }
 
+    /**
+     * 每页先观察聚合输入列的类型证据，再进入父类累积流程。
+     *
+     * <p>必须在 {@code super.accumulatePage} <b>之前</b>：父类可能因本页触发上一槽位溢写、并在
+     * 本页首次建表（{@code ensureIndices} 按规范类型解析结果/状态列类型）。观察只登记
+     * 「列 → 类型 + 是否有非 NULL 值」，全 NULL 页的类型只作暂定，后续带值页可升级。</p>
+     */
+    @Override
+    protected void accumulatePage(Page input) {
+        observeInputTypes(input);
+        super.accumulatePage(input);
+    }
+
+    private void observeInputTypes(Page input) {
+        VectorSchemaRoot root = input.getRoot();
+        if (root == null || root.getRowCount() == 0) return;
+        List<Field> fields = root.getSchema().getFields();
+        for (AggregationSpec spec : aggregations) {
+            observeInputColumn(root, fields, spec.inputColumn());
+            observeInputColumn(root, fields, spec.valueColumn());
+        }
+    }
+
+    private void observeInputColumn(VectorSchemaRoot root, List<Field> fields, String column) {
+        if (column == null) return;
+        for (int i = 0; i < fields.size(); i++) {
+            if (!fields.get(i).getName().equals(column)) continue;
+            FieldVector vec = root.getVector(i);
+            boolean hasValue = vec.getValueCount() > 0 && vec.getNullCount() < vec.getValueCount();
+            inputTypes.observe(column, fields.get(i).getType(), hasValue, vec);
+            return;
+        }
+    }
+
     // ==================== 抽象方法实现 ====================
 
     @Override
@@ -206,7 +247,8 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
             return new CollectHashTable(allocator, keyColumns, groupKeyFields,
                     collectValueColumns, collectValueFields);
         }
-        return new AggregationHashTable(allocator, keyColumns, groupKeyFields, aggregations);
+        return new AggregationHashTable(allocator, keyColumns, groupKeyFields, aggregations,
+                inputTypes::canonicalType);
     }
 
     @Override
@@ -363,7 +405,8 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
         if (collectMode || !keyColumns.isEmpty() || aggregations.isEmpty()) {
             return;
         }
-        AggregationHashTable ht = new AggregationHashTable(allocator, List.of(), List.of(), aggregations);
+        AggregationHashTable ht = new AggregationHashTable(allocator, List.of(), List.of(), aggregations,
+                inputTypes::canonicalType);
         try {
             // 没有输入页 ⇒ 输出列类型不能靠页 schema 解析（collect 的 List 子字段会退化成 Utf8）；
             // 用算子已知的上游 schema 对齐一次，保证空输入行的 schema 与规划期声明一致。
@@ -615,7 +658,10 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
             for (int i = 0; i < runs.size(); i++) if (runs.get(i).valid()) pq.add(i);
             if (pq.isEmpty()) return null;
 
-            List<Field> outFields = runs.get(pq.peek()).fields();
+            // ★归并压缩的中间文件必须按「规范类型」建列（键 + 标量状态），不能沿用首个源文件的
+            //   字段布局：源文件之间可能因首见页全 NULL 的猜测类型不同而异型，沿用者会把后续文件
+            //   的字符串/日期状态写进首文件的 Float8/DateDay 声明里（NFE / 年份溢出）。
+            List<Field> outFields = canonicalStateFields(stateColCount);
             if (outFields == null) return null;
 
             List<FieldVector> outVectors = new ArrayList<>(outFields.size());
@@ -723,10 +769,8 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
             if (spec.isCollectMap()) {
                 // COLLECT_MAP / MAP_AGG：map<key, value>（追加模式 value = list<value>）。子字段取
                 // key / value 输入列；状态走独立逐条目流，标量流里不占列。
-                Field keyIn = spec.inputColumn() == null
-                        ? null : inputSchema.findField(spec.inputColumn());
-                Field valIn = spec.valueColumn() == null
-                        ? null : inputSchema.findField(spec.valueColumn());
+                Field keyIn = canonicalInputField(spec.inputColumn());
+                Field valIn = canonicalInputField(spec.valueColumn());
                 outFields.add(spec.outputField(spec.outputColumn(), keyIn, valIn));
                 stateCol += stateColCount[si];
                 continue;
@@ -736,26 +780,83 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
                 // 不出现在标量溢写流里，故子字段一律取输入列（Field 层级必须带子字段，
                 // 光 ArrowType.List 不够）。
                 Field child = null;
-                Field in = spec.inputColumn() == null
-                        ? null : inputSchema.findField(spec.inputColumn());
+                Field in = canonicalInputField(spec.inputColumn());
                 if (in != null) child = new Field("item", in.getFieldType(), in.getChildren());
                 outFields.add(new Field(spec.outputColumn(), FieldType.nullable(new ArrowType.List()),
                         child != null ? List.of(child) : null));
                 stateCol += stateColCount[si];
                 continue;
             }
-            ArrowType type;
-            if (spillFields != null && stateColCount[si] > 0 && stateCol < spillFields.size()) {
-                type = spillFields.get(stateCol).getType();
-            } else {
-                Field in = spec.inputColumn() == null
-                        ? null : inputSchema.findField(spec.inputColumn());
-                type = spec.outputArrowType(in);
+            Field in = canonicalInputField(spec.inputColumn());
+            ArrowType type = null;
+            // ★结果类型跟随输入列的聚合（min/max/any/arg/sum/avg）一律按「数据确认」的规范类型
+            //   推导，不再信任首个溢写文件的声明 —— 首见页全 NULL 时列被猜成 Float8，后续页的
+            //   字符串/日期状态会在输出时被按 Float8 解析（NFE）或按 DateDay 截断（年份溢出）。
+            if (in != null && outputTypeFollowsInput(spec)) {
+                type = AggregationHashTable.resultTypeFor(spec, in.getType());
+            }
+            if (type == null) {
+                if (spillFields != null && stateColCount[si] > 0 && stateCol < spillFields.size()) {
+                    type = spillFields.get(stateCol).getType();
+                } else if (in != null) {
+                    type = spec.outputArrowType(in);
+                } else {
+                    type = spec.outputArrowType((Field) null);
+                }
             }
             outFields.add(new Field(spec.outputColumn(), FieldType.nullable(type), null));
             stateCol += stateColCount[si];
         }
         return outFields;
+    }
+
+    /**
+     * 结果类型是否完全跟随输入列类型（与 {@link AggregationHashTable#resultTypeFor} 的
+     * 「输入类型决定输出」分支同一集合）：这类规格的输出列必须按输入列规范类型推导。
+     */
+    private static boolean outputTypeFollowsInput(AggregationSpec spec) {
+        if (spec.aggregate() == null) return false;
+        String fn = spec.aggregate().functionName();
+        return "min".equals(fn) || "max".equals(fn) || "any".equals(fn) || "any_value".equals(fn)
+                || spec.isArgExtremum() || "sum".equals(fn) || "avg".equals(fn);
+    }
+
+    /**
+     * 输入列的 Field（类型替换成「数据确认」的规范类型；未观察 / 相同 / 无 schema → 原样）。
+     */
+    private Field canonicalInputField(String column) {
+        if (column == null || inputSchema == null) return null;
+        Field in = inputSchema.findField(column);
+        if (in == null) return null;
+        ArrowType canon = inputTypes.canonicalType(column);
+        if (canon == null || canon.equals(in.getType())) return in;
+        return new Field(in.getName(), new FieldType(in.isNullable(), canon, null, in.getMetadata()),
+                in.getChildren());
+    }
+
+    /**
+     * 标量溢写流的规范字段布局（键列 + 各标量规格的状态列），供归并压缩中间文件建列。
+     * 逐值流规格（count_distinct / collect）在标量流里不占列，跳过；与
+     * {@link AggregationHashTable#buildSpillRoot} 的列顺序/类型同一口径（后者已按规范类型建列）。
+     */
+    private List<Field> canonicalStateFields(int[] stateColCount) {
+        if (groupKeyFields == null) return null;
+        List<Field> fields = new ArrayList<>(groupKeyFields);
+        for (int si = 0; si < aggregations.size(); si++) {
+            if (distinctSpecFlag[si] || collectSpecFlag[si]) continue;
+            AggregationSpec spec = aggregations.get(si);
+            AggregateSpillFunction fn = requireSpill(si);
+            Field in = canonicalInputField(spec.inputColumn());
+            ArrowType outT = in != null
+                    ? AggregationHashTable.resultTypeFor(spec, in.getType())
+                    : spec.outputArrowType();
+            Field valIn = canonicalInputField(spec.valueColumn());
+            ArrowType ordT = valIn != null ? valIn.getType() : ArrowType.Utf8.INSTANCE;
+            for (int ci = 0; ci < stateColCount[si]; ci++) {
+                fields.add(fn.spillStateField(ci, spec.outputColumn(), outT, ordT));
+            }
+        }
+        return fields;
     }
 
     /** 分配一个输出批的向量组（初始容量 = 单批 key 数）。 */

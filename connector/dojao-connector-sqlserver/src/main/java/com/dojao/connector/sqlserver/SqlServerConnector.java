@@ -553,6 +553,28 @@ public class SqlServerConnector implements DojaoConnector, OverwriteEnable {
     }
 
     /**
+     * <b>表级解压膨胀系数</b> —— SQL Server 的 {@code sys.allocation_units.total_pages × 8192}
+     * 是<b>页分配</b>字节：未压缩表接近解压后行宽，但启用 <b>ROW / PAGE 压缩</b>
+     * （{@code sys.partitions.data_compression}）时页内数据是压缩的，内存里的 Arrow 列存是
+     * 解压后的值。这里用「元数据行数 × 采样 Arrow 平均行长 / 元数据字节」实测（60s 缓存），
+     * 比值 ≤ 1 时按 1.0，绝不下调体量。
+     *
+     * <p>该系数只影响 join 算法选型；估高最多多走一次可溢写的排序归并，估低才会运行期撞
+     * {@code build side too large}。</p>
+     */
+    @Override
+    public double joinSizeExpandRatio(String catalog, String schema, String table) {
+        return JdbcSizeEstimator.expandRatio(expandCacheKey(catalog, schema, table),
+                this, catalog, schema, table, () -> fetchRawStats(schema, table), SIZE_SAMPLE_ROWS);
+    }
+
+    /** 膨胀系数缓存的进程内唯一键（同一 URL 下不同连接器实例共享）。 */
+    private String expandCacheKey(String catalog, String schema, String table) {
+        return getClass().getName() + '\u0001' + jdbcUrl + '\u0001' + catalog
+                + '\u0001' + schema + '\u0001' + table;
+    }
+
+    /**
      * 列统计：SQL Server 的统计对象（{@code sys.stats}）只记录直方图属性，
      * 不像 PG {@code pg_stats} 那样直接暴露 NDV；猜一个基数比不报更危险，
      * 因此返回空列表（join 选型退回行数/字节估算）。

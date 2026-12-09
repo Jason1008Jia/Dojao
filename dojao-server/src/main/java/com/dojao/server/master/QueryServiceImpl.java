@@ -476,11 +476,32 @@ public class QueryServiceImpl {
         try {
             DojaoConnector conn = connectorProvider.get(table.catalog());
             stats = conn.getTableStats(table.catalog(), table.schema(), table.table());
+            // 列存 / 压缩型数据源（ClickHouse 的 system.tables.total_bytes、Hive/ORC/Parquet、Excel ZIP）
+            // 报的是<b>压缩后落盘字节</b>，而并行度决策按「内存驻留体积 ÷ 槽位」估分片数 —— 不换算会把
+            // 大表估成小表（如 ClickHouse 压缩 3~5 倍 → ceil(压缩体积/槽位)=1），整条 join + GROUP BY 聚合
+            // 全挤进单分区单 Worker，运行期撞该 Worker 的 Arrow 堆外上限 OOM。换算系数与 JoinDecider 同源
+            // （{@code DojaoConnector#joinSizeExpandRatio}），行存型连接器返回 1.0，天然无操作。
+            stats = decompressedForParallelism(stats,
+                    conn.joinSizeExpandRatio(table.catalog(), table.schema(), table.table()));
         } catch (Exception e) {
             log.warn("表元数据探查失败（回退默认并行度）: {} - {}", table.qualifiedName(), e.getMessage());
         }
         statsCache.put(key, stats);
         return stats;
+    }
+
+    /**
+     * 并行度决策用的「解压后体积」：压缩型数据源按表级膨胀系数把 {@link TableStats#byteSize()}
+     * 换算成内存驻留口径（与 {@code JoinDecider} 的 {@code expandRatio} 同源）。行存型连接器系数为
+     * 1.0 → 原样返回。
+     */
+    public static TableStats decompressedForParallelism(TableStats stats, double expandRatio) {
+        if (stats == null || stats.byteSize() <= 0 || !(expandRatio > 1.0)) {
+            return stats;
+        }
+        return new TableStats(stats.catalog(), stats.schema(), stats.table(),
+                stats.rowCount(), (long) Math.ceil(stats.byteSize() * expandRatio),
+                stats.columnStats(), stats.splitCount());
     }
 
     private static String probeKey(TableRef table) {

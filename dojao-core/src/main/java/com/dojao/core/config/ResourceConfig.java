@@ -281,6 +281,14 @@ public final class ResourceConfig {
      * 提前让路（退化到可溢写的排序归并）。1.0 = 关闭。
      */
     public static final String QUERY_JOIN_SKEW_RATIO = "query.join.skewRatio";
+    /**
+     * 哈希表<b>内存开销系数</b>（{@code query.join.hashOverheadRatio}，默认 1.4）：
+     * {@code JoinDecider} 拿到的 build 侧体量是「数据字节」，而运行期哈希表还包含 key 列重复存储、
+     * bucket / rowHash / 行号索引数组、Arrow 变长列容量取整等开销（见
+     * {@code JoinHashTable.estimateMemoryBytes()}）。判定哈希可行性前按该系数放大，避免
+     * 「数据装得下、哈希表装不下」的临界超限。1.0 = 关闭。
+     */
+    public static final String QUERY_JOIN_HASH_OVERHEAD_RATIO = "query.join.hashOverheadRatio";
     /** 广播 join 开关（{@code query.join.broadcast.enabled}）。 */
     public static final String QUERY_JOIN_BROADCAST_ENABLED = "query.join.broadcast.enabled";
     /** 文件型压缩数据源的「解压膨胀系数」（{@code query.join.compressedExpandRatio}）。 */
@@ -443,6 +451,12 @@ public final class ResourceConfig {
      * 可调 1.0 关闭。
      */
     public static final double DEFAULT_JOIN_SKEW_RATIO = 1.5;
+    /**
+     * 哈希表内存开销默认 1.4：连接器报的是「行数据字节」，哈希表还要 key 列副本 + 桶/哈希/行号数组
+     * + Arrow 容量取整。窄行（几十字节）时这部分可占 30%~50%，留 1.4 倍可覆盖绝大多数表；
+     * 估高最多多走一次可溢写的排序归并，估低才会运行期 fail-fast。
+     */
+    public static final double DEFAULT_JOIN_HASH_OVERHEAD_RATIO = 1.4;
     /** 广播默认开启。 */
     public static final boolean DEFAULT_JOIN_BROADCAST_ENABLED = true;
     /** 文件型压缩数据源默认膨胀系数 1.0：按文件字节估内存，若数据源是 ORC/Parquet 等压缩格式可调高。 */
@@ -1449,12 +1463,26 @@ public final class ResourceConfig {
      * 文件型压缩数据源的「解压膨胀系数」（{@code query.join.compressedExpandRatio}，默认 1.0）。
      *
      * <p>ORC / Parquet 报出的体量是<b>压缩后</b>的文件长度，而 join 的 build 侧在内存里是<b>解压后</b>
-     * 的 Arrow 列式向量 —— 直接按文件字节判会把本该走排序归并的表误判成「中表」。连接器可覆写
-     * {@code DojaoConnector.joinSizeExpandRatio()} 声明自己的系数，此处是全局兜底默认值。</p>
+     * 的 Arrow 列式向量 —— 直接按文件字节判会把本该走排序归并的表误判成「中表」。连接器必须实现
+     * {@code DojaoConnector.joinSizeExpandRatio(catalog,schema,table)} 声明自己按表的系数
+     * （受本配置兜底抬高），此处是全局兜底默认值。</p>
      */
     public static double joinCompressedExpandRatio() {
         double d = doubleValue(QUERY_JOIN_COMPRESSED_EXPAND_RATIO, DEFAULT_JOIN_COMPRESSED_EXPAND_RATIO);
         return d >= 1.0 ? d : DEFAULT_JOIN_COMPRESSED_EXPAND_RATIO;
+    }
+
+    /**
+     * 哈希表内存开销系数（{@code query.join.hashOverheadRatio}，默认 1.4，≥ 1.0）。
+     *
+     * <p>规划期 {@link com.dojao.core.resource.JoinDecider} 得到的 build 侧体量是<b>数据字节</b>
+     * （连接器统计 / 采样行宽），而运行期 {@code JoinHashTable} 还持有 key 列副本、bucket、
+     * rowHash、每组头尾指针与逐行 next 索引。判定哈希可行性前按本系数放大，使「规划通过」
+     * 与「运行期 build 守卫」口径一致。</p>
+     */
+    public static double joinHashOverheadRatio() {
+        double d = doubleValue(QUERY_JOIN_HASH_OVERHEAD_RATIO, DEFAULT_JOIN_HASH_OVERHEAD_RATIO);
+        return d >= 1.0 ? d : DEFAULT_JOIN_HASH_OVERHEAD_RATIO;
     }
 
     /**

@@ -777,7 +777,32 @@ function openPageSettings() {
 // ---------------- SQL 参数填写（submitQuery 检测到 ${name} 占位时）----------------
 
 /**
+ * ${name} 参数上一次取值的 localStorage 键（{name: value}）。
+ * 弹窗重开时按参数名预填，dt 这类反复输入的参数不用每次重敲。
+ */
+var SQL_PARAM_VALUES_KEY = 'dojao.sql.paramValues';
+
+/** 读取记住的参数值表；localStorage 不可用或内容损坏时返回空表。 */
+function loadSqlParamValues() {
+    try {
+        var obj = JSON.parse(window.localStorage.getItem(SQL_PARAM_VALUES_KEY) || 'null');
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
+    } catch (e) { /* 隐私模式 / 损坏内容忽略 */ }
+    return {};
+}
+
+/** 记住本次「运行」填写的参数值（同名覆盖，跨 SQL / 刷新保留）。 */
+function rememberSqlParamValues(values) {
+    var map = loadSqlParamValues();
+    Object.keys(values || {}).forEach(function (k) { map[k] = values[k]; });
+    try {
+        window.localStorage.setItem(SQL_PARAM_VALUES_KEY, JSON.stringify(map));
+    } catch (e) { /* ignore */ }
+}
+
+/**
  * 弹窗收集 SQL 里 ${name} 占位的取值，确认后回调替换结果。
+ * 输入框以上一次运行的同名参数值预填；点「运行」时才回写记忆。
  *
  * @param {string[]} names 去重后的参数名（按首次出现顺序）
  * @param {Function} onRun 回调，参数为 {name: value} —— 由调用方自行替换并执行
@@ -785,15 +810,17 @@ function openPageSettings() {
 function openSqlParamsDialog(names, onRun) {
     var overlay = mgModal('填写参数', '');
     var body = overlay.querySelector('.mg-body');
+    var remembered = loadSqlParamValues();
 
     body.innerHTML =
         '<div class="mg-note">这条 SQL 含参数占位（形如 <code>${name}</code>），'
         + '填写后点「运行」把它们替换成实际值再执行。</div>'
         + '<div class="mg-form" id="mg-param-form">'
         + (names || []).map(function (n) {
+            var prev = Object.prototype.hasOwnProperty.call(remembered, n) ? remembered[n] : '';
             return '<label class="mg-field"><span class="mg-param-key">${' + esc(n) + '}</span>'
                 + '<input type="text" class="mg-param-input" data-param="' + esc(n) + '" '
-                + 'placeholder="参数 ' + esc(n) + ' 的值"></label>';
+                + 'value="' + esc(prev) + '" placeholder="参数 ' + esc(n) + ' 的值"></label>';
         }).join('')
         + '</div>'
         + '<div class="mg-actions">'
@@ -813,6 +840,7 @@ function openSqlParamsDialog(names, onRun) {
     }
     function run() {
         var vals = collect();
+        rememberSqlParamValues(vals);
         mgClose();
         onRun(vals);
     }

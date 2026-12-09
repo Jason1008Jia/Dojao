@@ -52,10 +52,11 @@ import java.util.concurrent.atomic.AtomicReference;
  * 隔离。descriptor path = {@code ["exchange", exchangeId]}。</p>
  *
  * <p><b>背压</b>：Flight 客户端流式 {@code putNext} 在 gRPC 出站流控窗口耗尽时<b>阻塞</b>
- * （区别于裸 gRPC 非阻塞 onNext），因此 {@code SenderStream} 用<b>有界待发队列（容量 16）+
- * 单 flusher 线程</b>恢复 {@code ExchangeChannel.send} 的阻塞语义：{@code push} 向有界队列
- * {@code put}（队满即阻塞发送端 = HashPartition 分发线程阻塞 = 上游扫描阻塞），flusher 每次
- * {@code putNext} 随窗口阻塞 = 反映对端消费速率，与 local 有界队列语义一致。</p>
+ * （区别于裸 gRPC 非阻塞 onNext），因此 {@code SenderStream} 用<b>有界待发队列（容量 16 条 +
+ * 字节上限，默认 64MB）+ 单 flusher 线程</b>恢复 {@code ExchangeChannel.send} 的阻塞语义：
+ * {@code push} 向有界队列 {@code put}（队满 / 字节到顶即阻塞发送端 = HashPartition 分发线程阻塞
+ * = 上游扫描阻塞），flusher 每次 {@code putNext} 随窗口阻塞 = 反映对端消费速率，与 local
+ * 有界队列语义一致。</p>
  *
  * <p><b>页所有权</b>：网络路径 {@code send} 将页所有权<b>移交 flusher</b>（拷贝进流根后即
  * {@code page.close()}），调用方不再 close —— 否则异步 flusher 与调用方 close 竞态。
@@ -475,11 +476,20 @@ public final class NetworkExchangeChannel implements ExchangeChannel {
      *
      * <p>Flight 客户端流式 {@code putNext} 在 gRPC 出站流控窗口耗尽时阻塞（对流控自动感知），
      * 因此不需要 gRPC 版那套 isReady 闸门。仍保留<b>有界待发队列 + 单 flusher 线程</b>：
-     * {@code push} 队满阻塞发送端（= 上游扫描阻塞）；flusher 单线程串行 {@code putNext}
-     * （Flight 客户端流非线程安全），保持单流消息顺序（数据先于 complete / fail）。</p>
+     * {@code push} 在条数满或字节到顶时阻塞发送端（= 上游扫描阻塞）；flusher 单线程串行
+     * {@code putNext}（Flight 客户端流非线程安全），保持单流消息顺序（数据先于 complete / fail）。</p>
      */
     private static final class SenderStream {
         private static final int PENDING_CAPACITY = 16;
+        /**
+         * 待发队列的<b>字节上限</b>（默认 64MB；系统属性 {@code exchange.sendPendingBytes}，字节数）。
+         *
+         * <p>只限条数不够：页批上限 32MB，16 页在途可达 512MB × 每条流，且页都挂在交换分配器上；
+         * 下游慢（排序 / 溢写 / 压缩）时在途页把共享根顶爆（2026-12-09）。字节到顶时 {@link #push}
+         * 阻塞 —— 与队满同语义的背压。单页大于该上限时不参与等待（否则永远等不空），照常入队。</p>
+         */
+        private static final long PENDING_BYTES_LIMIT =
+                positiveLong("exchange.sendPendingBytes", 64L * 1024 * 1024);
         /**
          * 控制消息（COMPLETE/FAIL）等待「真正交给 Flight」的上限。COMPLETE/FAIL 只随已流动的数据
          * 排在后面（待发队列 ≤16 条 + gRPC 窗口），正常毫秒级；但<b>接收端消费慢不是故障</b>：
@@ -508,6 +518,12 @@ public final class NetworkExchangeChannel implements ExchangeChannel {
         private static long timeoutMs(String key, long defaultValue) {
             long v = Long.getLong(key, defaultValue);
             return v >= 1_000 ? v : defaultValue;
+        }
+
+        /** 读一个正数系统属性（字节数）；未配 / 非法 / ≤0 回退默认值。 */
+        private static long positiveLong(String key, long defaultValue) {
+            long v = Long.getLong(key, defaultValue);
+            return v > 0 ? v : defaultValue;
         }
         /**
          * 等接收端响应收尾 + 随后关读端的辅助线程池。<b>绝不能在 flusher 线程上等</b>：接收端可能
@@ -540,8 +556,10 @@ public final class NetworkExchangeChannel implements ExchangeChannel {
         private final String toWorkerId;
         private final String exchangeId;
         private final BufferAllocator allocator;
-        /** 有界待发队列：容量满时 push 阻塞发送端（= 上游扫描阻塞，与 local 语义一致）。 */
+        /** 有界待发队列：条数满时 push 阻塞发送端（= 上游扫描阻塞，与 local 语义一致）。 */
         private final BlockingQueue<Msg> pending = new LinkedBlockingQueue<>(PENDING_CAPACITY);
+        /** 在途消息字节合计（入队前记账、flusher 取走时销账）—— 队列的第二道背压闸。 */
+        private final AtomicLong pendingBytes = new AtomicLong();
         private final AtomicBoolean closed = new AtomicBoolean();
         /** 读写双子是否已关闭（flusher 收尾与 Worker 停止可能并发，只关一次）。 */
         private final AtomicBoolean streamClosed = new AtomicBoolean();
@@ -599,8 +617,8 @@ public final class NetworkExchangeChannel implements ExchangeChannel {
         }
 
         /**
-         * 推一条消息。有界队列 put（队满阻塞 = 背压）；流已失败则立即抛。调用方为发送端线程
-         * （HashPartition 分发线程），可与多个 Producer 片段并发调用。
+         * 推一条消息。有界队列 put（条数满 / 字节到顶均阻塞 = 背压）；流已失败则立即抛。调用方为
+         * 发送端线程（HashPartition 分发线程），可与多个 Producer 片段并发调用。
          *
          * <p><b>控制消息（COMPLETE/FAIL）送达确认</b>：入队后继续等待 flusher 确认「已 putNext」
          * （或已判定丢弃）才返回。旧实现入队即返回 —— flusher 后续 {@code putNext} 失败时消息被
@@ -620,7 +638,12 @@ public final class NetworkExchangeChannel implements ExchangeChannel {
             }
             // 登记「push 进行中」：flusher 的退出条件会把这段窗口包含进去，杜绝在途消息被丢。
             inFlightPushers.incrementAndGet();
+            // 字节先于入队记账（含正在等入队的在途页）：否则多个分发线程会同时看到「未满」
+            // 一拥而入，字节上限形同虚设。成功入队后由 flusher 取走时销账。
+            long msgBytes = msgBytes(msg);
+            boolean queued = false;
             try {
+                pendingBytes.addAndGet(msgBytes);
                 while (true) {
                     Throwable f = failure;
                     if (f != null) {
@@ -635,12 +658,22 @@ public final class NetworkExchangeChannel implements ExchangeChannel {
                         closePage(msg);
                         throw rejected(st);
                     }
+                    // 字节闸只等「别人」的字节（自己的已计入）：单页超过上限时 others 为 0，
+                    // 直接放行 —— 否则永远等不空，形成死锁。
+                    if (pendingBytes.get() - msgBytes > PENDING_BYTES_LIMIT) {
+                        Thread.sleep(20);   // 等 flusher 消费（中断按取消处理，由调用方传播）
+                        continue;
+                    }
                     if (pending.offer(msg, 100, TimeUnit.MILLISECONDS)) {
+                        queued = true;
                         break;
                     }
                 }
             } finally {
                 inFlightPushers.decrementAndGet();
+                if (!queued) {
+                    pendingBytes.addAndGet(-msgBytes);   // 未入队：销掉预记账
+                }
             }
             CountDownLatch ack = msg.ack();
             if (ack == null) {
@@ -672,6 +705,9 @@ public final class NetworkExchangeChannel implements ExchangeChannel {
             try {
                 while (true) {
                     Msg msg = pending.poll(100, TimeUnit.MILLISECONDS);
+                    if (msg != null) {
+                        pendingBytes.addAndGet(-msgBytes(msg));   // 已取走：销账（在途字节闸）
+                    }
                     if (msg == null) {
                         // 生产端已收尾（CLOSING/RELEASED）或通道停止，且「队列排空 + 没有 push 正在
                         // 入队」→ flusher 退出（finally 里收尾流、释放 root、摘除自己）。
@@ -778,6 +814,7 @@ public final class NetworkExchangeChannel implements ExchangeChannel {
             List<Msg> dropped = new ArrayList<>();
             Msg m;
             while ((m = pending.poll()) != null) {
+                pendingBytes.addAndGet(-msgBytes(m));   // 已出队：销账
                 closePage(m);
                 dropped.add(m);
             }
@@ -844,6 +881,19 @@ public final class NetworkExchangeChannel implements ExchangeChannel {
                 } catch (Throwable ignored) {
                     // 已关闭 / 已被下游接管：忽略
                 }
+            }
+        }
+
+        /** 消息占用的在途字节数（控制消息为 0；页按 Arrow 页大小计）。 */
+        private static long msgBytes(Msg msg) {
+            Page page = msg.page();
+            if (page == null) {
+                return 0L;
+            }
+            try {
+                return Math.max(0L, page.getSizeInBytes());
+            } catch (Throwable ignored) {
+                return 0L;   // 页已并发关闭：按 0 计（只影响背压精度）
             }
         }
 

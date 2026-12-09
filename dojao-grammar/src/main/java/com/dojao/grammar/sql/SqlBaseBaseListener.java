@@ -281,6 +281,18 @@ public class SqlBaseBaseListener implements SqlBaseListener {
 	 *
 	 * <p>The default implementation does nothing.</p>
 	 */
+	@Override public void enterShowCreateCatalog(SqlBaseParser.ShowCreateCatalogContext ctx) { }
+	/**
+	 * {@inheritDoc}
+	 *
+	 * <p>The default implementation does nothing.</p>
+	 */
+	@Override public void exitShowCreateCatalog(SqlBaseParser.ShowCreateCatalogContext ctx) { }
+	/**
+	 * {@inheritDoc}
+	 *
+	 * <p>The default implementation does nothing.</p>
+	 */
 	@Override public void enterDescribe(SqlBaseParser.DescribeContext ctx) { }
 	/**
 	 * {@inheritDoc}

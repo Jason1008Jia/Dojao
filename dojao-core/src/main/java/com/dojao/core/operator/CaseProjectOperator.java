@@ -16,6 +16,7 @@ import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.Float8Vector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.types.FloatingPointPrecision;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 
@@ -49,6 +50,9 @@ import java.util.Set;
  * @date 2026/8/21
  */
 public final class CaseProjectOperator extends AbstractMeasurableOperator {
+
+    private static final ArrowType FLOAT64 =
+            new ArrowType.FloatingPoint(FloatingPointPrecision.DOUBLE);
 
     private Operator upstream;
     private final List<CompiledCase> compiled;
@@ -149,6 +153,11 @@ public final class CaseProjectOperator extends AbstractMeasurableOperator {
         final ValueRef elseVal;                // 全不命中 → 此值（null = NULL）
         final boolean intMode;                 // true → BigIntVector；false → Float8Vector
         final boolean condExpr;                // 条件含通用表达式（需列名→下标映射逐行求值）
+        /**
+         * 静态类型推断不出时（declaredType == null）由「带非 NULL 值」的页确认的运行期列型，
+         * 确认后冻结、后续页沿用 —— 全 NULL 页不构成数据证据，不参与确认。
+         */
+        private ArrowType frozenFallback;
 
         CompiledCase(CaseProjection projection, List<CompiledBranch> branches, ValueRef elseVal,
                      boolean intMode, boolean condExpr) {
@@ -279,14 +288,27 @@ public final class CaseProjectOperator extends AbstractMeasurableOperator {
             // 非整数模式：先逐行求出原始值，再按实际结果类选向量类型。
             // ★分支结果可以是字符串（concat(province, city) / if(cond,'y','n')）—— 若无条件按
             //   Float8 写，会把字符串送进 asDouble 直接抛「非数值无法转 double」（B4）。
+            // ★运行期兜底列型由「带非 NULL 值」的页确认后<b>冻结</b>：全 NULL 页按暂定 Float8
+            //   产出但不冻结（没有类型证据，与下游聚合按暂定类型处理的口径一致）；首个带值页确认
+            //   Utf8 / Float8 后，后续页一律沿用冻结类型。已确认 Float8 的列再出现字符串等真实
+            //   冲突 → 响亮失败，不再让列型随页漂移（下游按首见页解析会静默错行/NFE）。
             Object[] values = new Object[rowCount];
             boolean numericOnly = true;
+            boolean hasValue = false;
             for (int r = 0; r < rowCount; r++) {
                 Object x = evalValue(root, r, indexOf);
                 values[r] = x;
-                if (x != null && !(x instanceof Number) && !(x instanceof Boolean)) numericOnly = false;
+                if (x != null) {
+                    hasValue = true;
+                    if (!(x instanceof Number) && !(x instanceof Boolean)) numericOnly = false;
+                }
             }
-            if (!numericOnly) {
+            ArrowType fallback = frozenFallback;
+            if (fallback == null && hasValue) {
+                fallback = numericOnly ? FLOAT64 : ArrowType.Utf8.INSTANCE;
+                frozenFallback = fallback;
+            }
+            if (fallback instanceof ArrowType.Utf8) {
                 VarCharVector v = new VarCharVector(derivedColumn, allocator);
                 v.allocateNew(rowCount);
                 for (int r = 0; r < rowCount; r++) {
@@ -297,6 +319,12 @@ public final class CaseProjectOperator extends AbstractMeasurableOperator {
                 }
                 v.setValueCount(rowCount);
                 return v;
+            }
+            if (hasValue && !numericOnly) {
+                throw new IllegalStateException("CASE 派生列 [" + derivedColumn + "] 的列型已由早先的带值页确认为 "
+                        + "DOUBLE，本页却出现非数值结果。派生列类型不能随页变化（下游会按首见页类型"
+                        + "解析，静默错行或 NumberFormatException）；请显式 CAST 该 CASE 表达式统一"
+                        + "类型后重试。");
             }
             Float8Vector v = new Float8Vector(derivedColumn, allocator);
             v.allocateNew(rowCount);

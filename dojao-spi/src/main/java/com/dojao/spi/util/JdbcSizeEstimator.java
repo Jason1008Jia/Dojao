@@ -1,9 +1,13 @@
 package com.dojao.spi.util;
 
+import com.dojao.common.config.CommonConfig;
 import com.dojao.common.data.Page;
 import com.dojao.spi.bean.ReadRequest;
 import com.dojao.spi.service.DojaoConnector;
 
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
 
 /**
@@ -130,5 +134,90 @@ public final class JdbcSizeEstimator {
         } catch (Exception e) {
             return -1L;
         }
+    }
+
+    // ==================== 解压膨胀系数 ====================
+
+    /**
+     * 膨胀系数采样行数：取一个完整 batch。样本越大，Arrow power-of-2 容量取整带来的
+     * 「每行字节」高估越被摊薄，实测比值越接近真实解压比。
+     */
+    public static final int EXPAND_SAMPLE_ROWS = CommonConfig.DEFAULT_BATCH_SIZE;
+
+    /** 系数缓存的 TTL：与连接器统计缓存同量级。统计只影响算法选型，60s 内复用快照足够。 */
+    private static final long EXPAND_CACHE_TTL_NANOS = TimeUnit.SECONDS.toNanos(60);
+    private static final int EXPAND_CACHE_MAX_ENTRIES = 4096;
+    /** 系数上限：防止异常元数据把规划彻底推向「永远排序归并」。 */
+    private static final double MAX_EXPAND_RATIO = 100.0;
+
+    /** <b>进程内静态共享</b>：Master 每次取连接器都是 {@code copy()}，实例级缓存跨查询无效。 */
+    private static final ConcurrentHashMap<String, CachedExpand> EXPAND_CACHE = new ConcurrentHashMap<>();
+
+    private record CachedExpand(long stampNanos, double ratio) {
+    }
+
+    /**
+     * <b>表级解压膨胀系数</b>（实测 + 进程内缓存）。
+     *
+     * <p>把连接器元数据报出的<b>物理字节</b>（可能是压缩后的页 / 文件长度）换算到 join build
+     * 侧真正驻留的<b>Arrow 列式字节</b>。做法是「元数据行数 × 采样平均行长 / 元数据字节」：
+     * 采样走 {@link #sampleAvgRowBytes}，是解压后的 Arrow 口径，与运行期 build 侧同量纲。</p>
+     *
+     * <p><b>为什么按实测而不是按引擎猜</b>：同一引擎也可能因行格式（InnoDB 页压缩、
+     * SQL Server page compression、PostgreSQL TOAST）产生压缩差异，硬编码「某库 = 不压缩」
+     * 会漏掉这些情况。实测比值 {@code ≤ 1.0} 时按 {@code 1.0}（例如元数据字节含索引、
+     * 或 Arrow 比磁盘更紧凑），绝不下调体量。</p>
+     *
+     * <p>该系数只影响 join 算法选型：估高最多多走一次可溢写的排序归并，估低才会运行期
+     * 撞 {@code build side too large}。采样失败 / 行数或字节未知 → {@code 1.0}（保守不膨胀）。</p>
+     *
+     * @param cacheKey 进程内唯一键（连接器类型 + JDBC URL + catalog.schema.table）
+     * @param rawStats 惰性取 {@code [rowCount, byteSize]}（{@code -1} = 未知）；缓存命中时不会调用
+     * @param sampleRows 采样行数；{@code ≤ 0} 用 {@link #EXPAND_SAMPLE_ROWS}
+     * @return ≥ 1.0 的乘数
+     */
+    public static double expandRatio(String cacheKey, DojaoConnector conn, String catalog,
+                                     String schema, String table, Supplier<long[]> rawStats,
+                                     int sampleRows) {
+        long now = System.nanoTime();
+        CachedExpand cached = EXPAND_CACHE.get(cacheKey);
+        if (cached != null && now - cached.stampNanos() < EXPAND_CACHE_TTL_NANOS) {
+            return cached.ratio();
+        }
+
+        double ratio = 1.0;
+        long[] raw = rawStats == null ? null : rawStats.get();
+        long rows = raw != null && raw.length > 0 ? raw[0] : -1L;
+        long bytes = raw != null && raw.length > 1 ? raw[1] : -1L;
+        if (rows > 0 && bytes > 0) {
+            int n = sampleRows > 0 ? sampleRows : EXPAND_SAMPLE_ROWS;
+            double avg = sampleAvgRowBytes(conn, catalog, schema, table, n);
+            if (avg > 0) {
+                double measured = (double) rows * avg / bytes;
+                if (measured > 1.0) {
+                    ratio = Math.min(MAX_EXPAND_RATIO, measured);
+                }
+            }
+        }
+        putExpand(cacheKey, now, ratio);
+        return ratio;
+    }
+
+    /** 等价于 {@link #expandRatio(String, DojaoConnector, String, String, String, Supplier, int)}
+     *  但使用 {@link #EXPAND_SAMPLE_ROWS}。 */
+    public static double expandRatio(String cacheKey, DojaoConnector conn, String catalog,
+                                     String schema, String table, Supplier<long[]> rawStats) {
+        return expandRatio(cacheKey, conn, catalog, schema, table, rawStats, EXPAND_SAMPLE_ROWS);
+    }
+
+    /** 写入系数缓存；超过上限先清过期项，仍满则整体清空（只是启发式，不做精细淘汰）。 */
+    private static void putExpand(String key, long now, double ratio) {
+        if (EXPAND_CACHE.size() >= EXPAND_CACHE_MAX_ENTRIES) {
+            EXPAND_CACHE.entrySet().removeIf(e -> now - e.getValue().stampNanos() >= EXPAND_CACHE_TTL_NANOS);
+            if (EXPAND_CACHE.size() >= EXPAND_CACHE_MAX_ENTRIES) {
+                EXPAND_CACHE.clear();
+            }
+        }
+        EXPAND_CACHE.put(key, new CachedExpand(now, ratio));
     }
 }

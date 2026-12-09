@@ -638,6 +638,11 @@ public class SemanticAnalyzer extends SqlBaseBaseVisitor<LogicalPlan> {
     }
 
     @Override
+    public LogicalPlan visitShowCreateCatalog(SqlBaseParser.ShowCreateCatalogContext ctx) {
+        return new LogicalPlan.ShowCreateCatalog(ctx.identifier().getText());
+    }
+
+    @Override
     public LogicalPlan visitDescribe(SqlBaseParser.DescribeContext ctx) {
         return new LogicalPlan.Describe(extractQualifiedName(ctx.qualifiedName()));
     }
@@ -1838,12 +1843,14 @@ public class SemanticAnalyzer extends SqlBaseBaseVisitor<LogicalPlan> {
      * 窗口排序 / join 输出 schema）各自按名字解析，可能取到不同出现位置 ⇒ 静默 0 行
      * （线上 2026-11-23：重复 {@code es_update_time} 导致 {@code rr=1} 过滤后结果为空）。</p>
      *
-     * <p>显式列（别名 / 列引用 / 表达式）相互查重；<b>显式别名与 {@code *} 展开列</b>也查重
+     * <p>显式列（别名 / 列引用 / 表达式）相互查重；<b>显式列（别名或裸列引用）与 {@code *} 展开列</b>也查重
      * —— {@code SELECT *, f(x) AS y FROM t} 而 t 本身有列 y 时，派生表里 y 出现两份，
      * 外层按列名绑定只能命中其一（线上 2026-11-27：ES 平铺表自带 {@code job_name}，
      * 查询又 {@code json_array_explode(...) AS job_name} ⇒ 投影型派生源拒绝下沉（派生列名与
      * 基表列重名）→ 整侧派生表回退 A 方案物化 → 物化结果 540MB 撞
-     * {@code query.cte.wire.maxBytes=512MB} 直接失败）。{@code *} 展开列<b>之间</b>的重名
+     * {@code query.cte.wire.maxBytes=512MB} 直接失败）。裸列引用同理：{@code SELECT *, e_shop_tag_category}
+     * 与星号已含的同名列并存，同样判重（2026-12-08：该类派生体被迫回退 A 方案物化，且执行期
+     * 按名解析直接报「同名列表源列出现 2 次」）。{@code *} 展开列<b>之间</b>的重名
      * （{@code select *} 包 join 同名列）仍不查（外层通常加限定引用）。</p>
      */
     private void validateDerivedColumnNames(LogicalPlan innerPlan, ParserRuleContext ctx) {
@@ -1866,6 +1873,13 @@ public class SemanticAnalyzer extends SqlBaseBaseVisitor<LogicalPlan> {
                     }
                 } else {
                     name = deriveItemName(expr);
+                    if (starCols.contains(name.toLowerCase(Locale.ROOT))) {
+                        error(ctx, "派生表/CTE 的输出列名重复: \"" + name
+                                + "\" —— 显式列与 SELECT * 展开的同名基表列并存，外层按列名绑定"
+                                + "只能命中其中一个（取错列 / 执行期按名解析冲突）。"
+                                + "请删掉多余的显式列或加别名，如 " + name + "_2");
+                        continue;
+                    }
                 }
                 if (name.isEmpty()) continue;
                 String prev = seen.putIfAbsent(name.toLowerCase(Locale.ROOT), name);
