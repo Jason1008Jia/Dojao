@@ -180,6 +180,19 @@ public final class CsvDirConnector implements DojaoConnector {
 
     // ==================== 统计探查（并行度估算用） ====================
 
+    /**
+     * <b>表级解压膨胀系数</b> —— 本连接器读的是<b>未压缩</b>的 UTF-8 文本文件，
+     * {@link #getTableStats} 报的文件长度就是解压后行宽的量级，因此显式声明 1.0。
+     *
+     * <p>这是连接器的<b>契约</b>：报「压缩后字节」的数据源（列存 / ZIP 容器 / ORC/Parquet）
+     * 必须覆写本方法给出 &gt; 1 的系数，否则 join 规划会把大表误判成中表，运行期撞
+     * {@code HashJoin build side too large}。新建连接器时别省略这个方法。</p>
+     */
+    @Override
+    public double joinSizeExpandRatio(String catalog, String schema, String table) {
+        return 1.0;
+    }
+
     @Override
     public TableStats getTableStats(String catalog, String schema, String table) {
         List<String> files = partFiles(schema, table);

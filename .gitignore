@@ -1,0 +1,43 @@
+# IDE
+.idea/
+*.iml
+
+# Maven
+target/
+
+# 测试代码不入库：所有模块 src/test 下的测试类只留在工作副本
+**/src/test/
+
+# 探针 classpath / 本地日志 / 临时计划输出（各模块根目录随手生成的副产物）
+cp*.txt
+cli-cp.txt
+*.log
+plan*.txt
+
+# ANTLR 生成中间产物（入库的解析器在 src/main/java 的 com.dojao.grammar.sql 下）
+dojao-grammar/gen/
+
+# SQLite 运行时 WAL/SHM
+*.db-shm
+*.db-wal
+
+# 本地发行包装配模块（只在工作副本保留，不入库）
+/dojao-dist/
+
+# 运行时数据（SQLite 元数据 db 等）
+/data/
+
+# 溢写目录（query.spill.dir 默认 <DOJAO_HOME>/spill）
+spill/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# 本地视觉核验截图 / CDP 脚本（不入库）
+/.shots/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
