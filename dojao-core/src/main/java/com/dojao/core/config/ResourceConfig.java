@@ -319,6 +319,13 @@ public final class ResourceConfig {
      */
     public static final String QUERY_CTE_WIRE_MAX_BYTES = "query.cte.wire.maxBytes";
     /**
+     * 物化 CTE wire 载荷的<b>进程级</b>合计上限（{@code query.cte.wire.totalMaxBytes}）。
+     *
+     * <p>{@code query.cte.wire.maxBytes} 只限单个物化体；多个物化体（多条派生体 / 多个物化
+     * CTE）各自在限内、合计却可轻易超过 Master 堆。</p>
+     */
+    public static final String QUERY_CTE_WIRE_TOTAL_MAX_BYTES = "query.cte.wire.totalMaxBytes";
+    /**
      * 多维聚合展开开关（{@code query.groupingSets.expand}，默认开）：{@code ROLLUP/CUBE/GROUPING SETS}
      * 只扫一次表（展开算子 + 单次聚合）而非每维度组合各扫一次（UNION ALL 多腿）。关掉 = 回退旧多腿路径。
      */
@@ -471,6 +478,10 @@ public final class ResourceConfig {
     public static final boolean DEFAULT_CTE_MATERIALIZE = true;
     /** wire 载荷总量默认上限：512MB（单条 CTE；超出需显式调高）。 */
     public static final long DEFAULT_CTE_WIRE_MAX_BYTES = 512L * 1024 * 1024;
+    /** 进程级 wire 载荷合计自动派生 = max(64MB, 最大堆 × 0.4)：其余 60% 留给执行期堆分配。 */
+    public static final double DEFAULT_CTE_WIRE_TOTAL_HEAP_RATIO = 0.4;
+    /** 进程级 wire 载荷合计自动派生的下限 64MB（极小堆测试环境仍可用）。 */
+    public static final long DEFAULT_CTE_WIRE_TOTAL_MIN_BYTES = 64L * 1024 * 1024;
     /** 多维聚合展开默认开启（表只扫一次，各维度组合由放大后的行在聚合端分开）。 */
     public static final boolean DEFAULT_GROUPING_SETS_EXPAND = true;
     /** Master 侧回退单机聚合默认预算 256M（见 {@link #masterAggregationMemoryBytes()}）。 */
@@ -1444,6 +1455,29 @@ public final class ResourceConfig {
      */
     public static long cteWireMaxBytes() {
         return longValue(QUERY_CTE_WIRE_MAX_BYTES, DEFAULT_CTE_WIRE_MAX_BYTES);
+    }
+
+    /**
+     * 物化 CTE wire 载荷的<b>进程级</b>合计上限（{@code query.cte.wire.totalMaxBytes}）。
+     *
+     * <p>载荷是 Master 堆上的 {@code byte[]}，进程内所有查询的物化体合计算同一本账：单条
+     * 查询的多条派生体、或并发查询的多份物化，各自在单体重置上限（{@code query.cte.wire.maxBytes}）
+     * 之内、合计仍可顶爆 Master 堆。未显式配置时按当前 JVM 最大堆自动派生
+     * {@code max(64MB, 最大堆 × 0.4)}（Master 堆 ≈ {@code system.master.memory × heapRatio}，
+     * 见部署 conf 的派生链）；显式配置 {@code <= 0} = 关闭该闸。</p>
+     */
+    public static long cteWireTotalMaxBytes() {
+        String v = value(QUERY_CTE_WIRE_TOTAL_MAX_BYTES, null);
+        if (v != null && !v.isBlank()) {
+            try {
+                return Long.parseLong(v.trim());
+            } catch (NumberFormatException ignored) {
+                // 非法值落自动派生，不因配置笔误关闭保护
+            }
+        }
+        long heap = Runtime.getRuntime().maxMemory();
+        return Math.max(DEFAULT_CTE_WIRE_TOTAL_MIN_BYTES,
+                (long) (heap * DEFAULT_CTE_WIRE_TOTAL_HEAP_RATIO));
     }
 
     /**

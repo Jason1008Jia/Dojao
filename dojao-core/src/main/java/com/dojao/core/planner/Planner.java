@@ -112,6 +112,18 @@ public final class Planner {
     private final Map<String, MaterializedCteConnector> cteConnectors = new java.util.HashMap<>();
 
     /**
+     * 派生体结构指纹 → 已登记物化 Store（键按 <b>record 结构相等</b> 比较，与
+     * {@link #materializedCtes} 的对象身份口径有意不同）。
+     *
+     * <p>正文完全相同的两段匿名派生子查询在语法树上是<b>不同对象</b>，身份口径下会被各物化
+     * 一遍 —— 2026-12-10 生产事故：t1c / t6a 两段相同的 {@code collect_ordered_list} 子查询
+     * 各产出 132MB wire 载荷，并行预取把两份编码同时压在 Master 堆上直接 OOM。结构相等的
+     * 查询体物化结果逐行相同，复用同一 Store 只执行一次、只编码一次。</p>
+     */
+    private final Map<LogicalPlan, MaterializedCteScanOperator.Store> derivedStoresByShape =
+            new java.util.HashMap<>();
+
+    /**
      * 派生下沉拒绝埋点去重：同一关系 + 同一原因只报一次。A-方案重试会让同一个派生关系在
      * 一次规划里被 {@code planDerived*} 检查 2–4 次，不去重会刷屏。
      */
@@ -289,6 +301,7 @@ public final class Planner {
             }
         }
         materializedCtes.clear();
+        derivedStoresByShape.clear();
         cteCatalogs.clear();
         cteConnectors.clear();
         auxiliaryOperatorQueryIds.clear();
@@ -3761,7 +3774,15 @@ public final class Planner {
                 boolean alreadyMaterialized = materializedCtes.containsKey(body);
                 if (!alreadyMaterialized && (all || !derivedStreamable(rel))) {
                     registerDerivedStore(rel, body);
-                    fresh.add(materializedCtes.get(body));
+                    MaterializedCteScanOperator.Store store = materializedCtes.get(body);
+                    // 结构相同的两段派生体复用同一 Store：不能重复进预取组。
+                    boolean dup = false;
+                    for (MaterializedCteScanOperator.Store s : fresh) {
+                        if (s == store) { dup = true; break; }
+                    }
+                    if (!dup) {
+                        fresh.add(store);
+                    }
                     alreadyMaterialized = true;
                 }
                 if (alreadyMaterialized) {
@@ -3829,11 +3850,23 @@ public final class Planner {
         }
     }
 
-    /** 登记一份派生体物化 Store（幂等：同一查询体对象只登记一次）。 */
+    /**
+     * 登记一份派生体物化 Store（幂等：同一查询体对象只登记一次；<b>结构相同</b>的另一查询体
+     * 复用已登记 Store，不重复物化 / 编码）。
+     */
     private void registerDerivedStore(LogicalPlan.ResolvedRelation rel, LogicalPlan body) {
         String name = rel.table().isBlank() ? "derived" : rel.table();
-        materializedCtes.put(body, new MaterializedCteScanOperator.Store(
-                name, () -> planMaterializedBody(body)));
+        MaterializedCteScanOperator.Store reused = derivedStoresByShape.get(body);
+        if (reused != null) {
+            materializedCtes.put(body, reused);
+            System.err.printf("[Planner] A 方案：派生体 %s 与已登记派生体结构相同，复用同一物化 Store（%d 列）%n",
+                    name, rel.columns().size());
+            return;
+        }
+        MaterializedCteScanOperator.Store store = new MaterializedCteScanOperator.Store(
+                name, () -> planMaterializedBody(body));
+        materializedCtes.put(body, store);
+        derivedStoresByShape.put(body, store);
         System.err.printf("[Planner] A 方案：派生体 %s 物化为哨兵基表（%s，%d 列）%n",
                 name, body instanceof LogicalPlan.SetOperation ? "SETOP" : "SELECT",
                 rel.columns().size());
