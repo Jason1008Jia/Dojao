@@ -551,6 +551,9 @@ public class HashPartitionOperator extends AbstractMeasurableOperator implements
             }
             Thread.currentThread().interrupt();
         } catch (Throwable t) {
+            // 分发线程是 join / 聚合链条的「拉取端」：上游分配器撞满时，Arrow OOM 会在这里才炸出来
+            // （失败页的拷贝/组装发生在链内更深处）。补打节点内存全账，同一 OOM 实例由 WeakHashMap 去重。
+            OomDiagnostics.logIfArrowOom("HashPartition 分发线程（" + numPartitions + " 桶）", t);
             if (distributorFailure == null) distributorFailure = t;
             if (exchangeChannel != null) {
                 notifyRemoteFail(t);   // 分布式：通知接收端失败（而非完成），防止其挂起

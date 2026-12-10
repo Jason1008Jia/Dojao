@@ -136,8 +136,30 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
     /** 当前已取得的构建预约字节合计（{@link #buildReserveLock} / volatile 读）。 */
     private volatile long reservedBuildBytes;
     private final Object buildReserveLock = new Object();
-    /** 各分区构建表的实见估算（增量预约的判据；分区线程各自写自己的槽位）。 */
-    private final AtomicLong[] partitionBuildEstimate;
+    /**
+     * 各分区构建表的<b>实占字节</b>（Arrow buffer 容量口径 + 堆侧数组，见
+     * {@link JoinHashTable#actualMemoryBytes()}；分区线程各自写自己的槽位）。
+     *
+     * <p>增量预约必须按实占而不按 {@link JoinHashTable#estimateMemoryBytes()} 的逻辑估算：Arrow 按
+     * 2 的幂扩容，实际容量可比估算大出近一倍 —— 按估算预约等于把节点台账算虚，兄弟片段据此误判
+     * 「还有余量」，合账时撞满共享根（生产事故：Filter 拷贝 128KB 时 Arrow OOM，叶子已占 1.11GB）。</p>
+     */
+    private final AtomicLong[] partitionBuildActual;
+    /** 本算子分配器上限（字节）；0 = 无上限（离线探针 / 未设限），不做实占闸。 */
+    private final long allocLimit;
+    /** 组装一页 + 下游（Filter / HashPartition 桶拷贝）再拷一份的瞬时峰值保留余量。 */
+    private final long outputSafetyBytes;
+    /** 构建预约可跟到的上限（= 分配器上限 − 输出预算；有限分配器时 ≥ {@link #memoryLimit}）。 */
+    private final long buildReserveCeiling;
+    /**
+     * 各分区线程<b>正在组装</b>的输出字节合计（尚未入 resultQueue）。
+     *
+     * <p>{@link #pendingOutputBytes} 的字节预算只管「已入队」的页；N 个分区线程同时组装时，
+     * 在制缓冲（每页可达 {@link BatchLimits#batchBytes()}）同样吃分配器。不把在制量算进准入，
+     * 多个线程会在预算边界同时放行 ⇒ 合计越过 allocator 上限（生产：多个 join 分区线程组装的
+     * 同时在制 + 排队页 + 构建表，在分发线程拉下游页时撞满分配器）。</p>
+     */
+    private final AtomicLong inFlightAssemblyBytes = new AtomicLong();
     /**
      * 右表（build 侧）<b>声明列</b>，来自计划期（{@code JoinStep.declaredRightFields}）；null/空 = 未声明。
      *
@@ -348,17 +370,29 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
         // 输出缓冲字节预算：allocator 上限扣掉 build 预算（buildSide 已按 memoryLimit/摊薄桶数 逐桶强制，
         // 总和 ≤ memoryLimit）后按比例留给输出。分配器无上限时不设闸（离线探针）。
         this.outputByteBudget = computeOutputByteBudget(allocLimit);
+        this.allocLimit = (allocLimit > 0 && allocLimit != Long.MAX_VALUE) ? allocLimit : 0L;
+        // 瞬时余量 = 组装的一页 + 下游再拷一份的峰值：默认 2 × 全链路批上界（64MB），
+        // 小分配器上按上限 1/4 收缩（避免闸门把探针/小内存机的可用额度算成 0），下限 8MB。
+        this.outputSafetyBytes = this.allocLimit > 0
+                ? Math.max(8L * 1024 * 1024,
+                        Math.min(2L * BatchLimits.batchBytes(), this.allocLimit / 4))
+                : 0L;
+        // 构建预约（以及实占闸）的上限：分配器还要留出输出预算，构建实际最多能占到这里。
+        this.buildReserveCeiling = this.allocLimit > 0
+                ? Math.max(memoryLimit,
+                        this.allocLimit - Math.min(this.outputByteBudget, this.allocLimit))
+                : Long.MAX_VALUE;
         // 分区源恒定并行（单机每分区队列 + 后台分发线程；分布式跨机灌入），本算子的执行形态依赖它
         this.partitionRowsOut = new AtomicLong[this.numPartitions];
         this.partitionBytesIn = new AtomicLong[this.numPartitions];
         this.partitionBytesOut = new AtomicLong[this.numPartitions];
-        this.partitionBuildEstimate = new AtomicLong[this.numPartitions];
+        this.partitionBuildActual = new AtomicLong[this.numPartitions];
         this.partitionDone = new boolean[this.numPartitions];
         for (int i = 0; i < this.numPartitions; i++) {
             partitionRowsOut[i] = new AtomicLong();
             partitionBytesIn[i] = new AtomicLong();
             partitionBytesOut[i] = new AtomicLong();
-            partitionBuildEstimate[i] = new AtomicLong();
+            partitionBuildActual[i] = new AtomicLong();
         }
     }
 
@@ -463,12 +497,16 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
     }
 
     /**
-     * 增量取得构建表预约：目标 = {@code min(memoryLimit, 实见估算 + max(估算/4, 1MB))}。
+     * 增量取得构建表预约：目标 = {@code min(buildReserveCeiling, 实占 + max(实占/4, 1MB))}。
      *
-     * <p>构建开始前没有可靠估算（build 页随 shuffle 到达），故按实见大小逐步取得；25%/1MB 的
-     * 增长余量避免每插一页都来排队。余量不足时在节点台账上有界等待（query.memory.waitMaxMs，
-     * 默认 1 分钟），超时抛 {@link NodeMemory.ReservationTimeoutException}——构建线程失败、
-     * 查询响亮失败、节点存活。整算子预约合计封顶 {@link #memoryLimit}（与 build 守卫同口径）。</p>
+     * <p>构建开始前没有可靠预期（build 页随 shuffle 到达），故按<b>实占</b>（{@link #partitionBuildActual}，
+     * Arrow buffer 容量口径）逐步取得；25%/1MB 的增长余量避免每插一页都来排队。余量不足时在节点台账上
+     * 有界等待（query.memory.waitMaxMs，默认 1 分钟），超时抛
+     * {@link NodeMemory.ReservationTimeoutException}——构建线程失败、查询响亮失败、节点存活。</p>
+     *
+     * <p>上限 {@link #buildReserveCeiling}（= 分配器上限 − 输出预算）：Arrow 实占可比计划 memoryLimit
+     * 大近一倍，若仍按 memoryLimit 封顶，台账会在最吃紧的时候少记真实占用，兄弟片段据此继续放进来
+     * —— 宁可有界等待 / 超时响亮失败，也不让共享根被捂到 OOM。</p>
      */
     private void ensureBuildReserved(long needBytes) throws InterruptedException {
         if (needBytes <= 0L || needBytes <= reservedBuildBytes) {
@@ -478,7 +516,7 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
             if (needBytes <= reservedBuildBytes) {
                 return;
             }
-            long target = Math.min(memoryLimit,
+            long target = Math.min(buildReserveCeiling,
                     needBytes + Math.max(needBytes / 4, 1L * 1024 * 1024));
             if (target <= reservedBuildBytes) {
                 return;
@@ -489,6 +527,15 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
             buildReservations.add(r);
             reservedBuildBytes += delta;
         }
+    }
+
+    /** 全算子构建表实占合计（各分区槽位求和；分区线程并发写各自槽位，读到的是保守下界）。 */
+    private long aggregateBuildActualBytes() {
+        long total = 0L;
+        for (AtomicLong actual : partitionBuildActual) {
+            total += actual.get();
+        }
+        return total;
     }
 
     /** 归还全部构建预约（幂等；doClose 单点调用，wait 线程先被中断终止）。 */
@@ -524,7 +571,7 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
 
     @Override
     protected void doClose() throws Exception {
-        shuttingDown = true;   // 让在 awaitOutputBudget() 中等待的工作线程尽快退出
+        shuttingDown = true;   // 让在 awaitAssemblyCredit() 中等待的工作线程尽快退出
         if (workers != null) {
             workers.shutdownNow();
             try { workers.awaitTermination(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
@@ -670,14 +717,12 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
                             "HashJoin partition %d build side too large: %s exceeds per-partition budget %s",
                             j.pid, formatBytes(mem), formatBytes(memBudget)));
                 }
-                // 节点级不可溢写台账：按全算子实见估算增量预约（余量不足时有界等待，超时响亮失败）。
-                // 放在 build 守卫之后：守卫先按本地预算硬顶，台账只解决「多个合规构建表合账超根」。
-                partitionBuildEstimate[j.pid].set(mem);
-                long totalBuildEstimate = 0L;
-                for (AtomicLong est : partitionBuildEstimate) {
-                    totalBuildEstimate += est.get();
-                }
-                ensureBuildReserved(totalBuildEstimate);
+                // 节点级不可溢写台账：按全算子<b>实占</b>增量预约（余量不足时有界等待，超时响亮失败）。
+                // 放在 build 守卫之后：守卫按计划的逻辑预算硬顶，台账负责「多个构建表合账不超共享根」——
+                // 判据必须用 Arrow 容量实占（2 次幂扩容，可比逻辑估算大近一倍），否则台账算虚、
+                // 兄弟片段继续放行，最终在共享根最后 1KB 处随机 OOM。
+                partitionBuildActual[j.pid].set(j.table.actualMemoryBytes());
+                ensureBuildReserved(aggregateBuildActualBytes());
             } finally {
                 page.close();
             }
@@ -790,7 +835,7 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
             }
             return;
         }
-        assembleAndEnqueue(j, () -> assemble(j));
+        assembleAndEnqueue(j, j.batchBytes, () -> assemble(j));
         j.batchSize = 0;
         j.batchBytes = 0;
 
@@ -809,50 +854,88 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
     }
 
     /**
-     * 组装一页输出并放入结果队列 —— <b>生产端唯一出口</b>，统一走输出字节预算闸门与排队记账。
+     * 组装一页输出并放入结果队列 —— <b>生产端唯一出口</b>，统一走实占准入闸与排队记账。
      *
      * <p>probe 残余页（{@link #flush}）与 RIGHT/FULL 补发行（{@link #emitUnmatched}）共用此路径，
      * 保证任何输出生成点都受同一份背压约束，不会出现「某条路径绕过限流」。组装前先过
-     * {@link #awaitOutputBudget()}（排队输出字节越预算即等待），组装后按真实字节入账，{@link #doNext}
-     * 取出时递减。</p>
+     * {@link #awaitAssemblyCredit(long)}（分配器余量不足即等待），组装后按真实字节入账、在制额度
+     * 转排队记账，{@link #doNext} 取出时递减。</p>
      *
-     * @param builder 真正组装该页的逻辑（由调用方给出，本方法负责限流与记账）
+     * @param expectBytes 本页预计字节（批内逻辑累计；只用于准入预估，入账用组装后的真实大小）
+     * @param builder     真正组装该页的逻辑（由调用方给出，本方法负责限流与记账）
      */
-    private void assembleAndEnqueue(PartitionJoin j, Supplier<VectorSchemaRoot> builder)
+    private void assembleAndEnqueue(PartitionJoin j, long expectBytes, Supplier<VectorSchemaRoot> builder)
             throws InterruptedException {
-        awaitOutputBudget();
-        VectorSchemaRoot outRoot = builder.get();
+        boolean credited = awaitAssemblyCredit(expectBytes);
+        VectorSchemaRoot outRoot;
+        try {
+            outRoot = builder.get();
+        } catch (RuntimeException | Error e) {
+            if (credited) inFlightAssemblyBytes.addAndGet(-Math.max(0L, expectBytes));
+            throw e;
+        }
         Page out = tagPartitionIds ? Page.partitioned(outRoot, j.pid) : Page.fromRoot(outRoot);
         long bytes = out.getSizeInBytes();
-        pendingOutputBytes.addAndGet(bytes);                 // 入账：排队中，doNext 取出时递减
+        pendingOutputBytes.addAndGet(bytes);                          // 入账：排队中，doNext 取出时递减
+        if (credited) inFlightAssemblyBytes.addAndGet(-Math.max(0L, expectBytes));   // 在制额度转排队记账
         partitionRowsOut[j.pid].addAndGet(out.getRowCount());   // 监控：该分区已发出行数
         partitionBytesOut[j.pid].addAndGet(bytes);              // 监控：该分区已发出字节
-        resultQueue.put(out);
+        try {
+            resultQueue.put(out);
+        } catch (InterruptedException e) {
+            pendingOutputBytes.addAndGet(-bytes);   // 未入队：撤回排队记账并关页（取消路径不漏页）
+            try { out.close(); } catch (Exception ignored) {}
+            throw e;
+        }
     }
 
     /**
-     * 输出水位闸门 —— 组装输出前的背压入口。
+     * 组装输出前的<b>实占准入闸</b> —— 按分配器「已用 + 在制 + 本页预计 + 瞬时余量」判断能否再组装一页。
      *
-     * <p>本算子的 build 哈希表、各分区<b>在制</b>输出页、结果队列中<b>排队</b>的输出页，全部从同一个
-     * allocator（上限 = {@link ResourceConfig#queryDirectLimit()}）分配。原先只按「结果队列最多
-     * {@link #RESULT_QUEUE_CAPACITY} 页」限流，而每页可达 {@link #JOIN_SEND_BATCH_SIZE}(5W) 行 ——
-     * 宽行 + 下游（窗口算子等）消费慢时，排队页字节数足以把 allocator 顶到上限，再组装下一页即
-     * {@code Arrow OutOfMemoryException}（线上 {@code assemble} 处 435MB / 416MB）。</p>
+     * <p>旧闸门只看 {@link #pendingOutputBytes}（已入队页的逻辑字节），三个盲区叠加会把 allocator 顶爆：
+     * ① 构建表 <b>Arrow 实占</b>高于 memoryLimit（2 次幂扩容，见 {@link JoinHashTable#actualMemoryBytes()}）；
+     * ② N 个分区线程同时组装的在制缓冲不在排队账上（{@link #inFlightAssemblyBytes}）；
+     * ③ 下游 Filter / HashPartition 对页再拷一份（dst 向量按源页分配器创建）是瞬时峰值。
+     * 生产事故（2026-12-09 对账作业）：fail 于 {@code FilterOperator.doNext} 拷 128KB —— 大小与位置
+     * 都毫无意义，真正原因是 join 分配器（构建表 + 在制 + 排队输出 + 下游拷贝）已近满。</p>
      *
-     * <p>闸门语义：排队输出字节越过 {@link #outputByteBudget} 就等待，让下游消费把内存还回来。
-     * <b>这个等待必定能推进</b>（因此无需超时）：条件 {@code pendingOutputBytes > budget} 意味着结果
-     * 队列里确有排队页，而排队页只能由下游 {@link #doNext} 取出递减；一旦越预算，所有生产线程都在此
-     * 等待、不再新增 → 总量只减不增，直到回落。若查询取消，工作线程被 {@code shutdownNow} 中断，
-     * {@code sleep} 抛 {@link InterruptedException} 即退出；{@link #doClose} 置 {@link #shuttingDown} 亦可
-     * 提前放行。分配器<b>无上限</b>（离线探针）时 {@link #outputByteBudget} 为 {@link Long#MAX_VALUE}，不设闸。</p>
+     * <p>闸门语义：不满足「已用 + 在制 + 预计 + 余量 ≤ 上限」或排队字节越预算就等待 —— 排队页只能由
+     * 下游 {@link #doNext} 取出释放，生产端全体停等时总量只减不增，等待必定能推进。若<b>构建表自身</b>
+     * 已大到任何一页都放不下（等待也不可能推进），响亮失败并给出修法，而不是在链条更深处随机 OOM。
+     * 与排队预算同开同关：离线探针覆写 {@link #computeOutputByteBudget} 返回 {@link Long#MAX_VALUE}
+     * 时整道闸关闭（对照组复现旧行为）。取消（shutdownNow 中断 / {@link #doClose} 置
+     * {@link #shuttingDown}）都走放行退出。</p>
+     *
+     * @return true = 闸门开启且已记入在制额度（组装完成后转排队记账）；false = 无闸
      */
-    private void awaitOutputBudget() throws InterruptedException {
+    private boolean awaitAssemblyCredit(long expectBytes) throws InterruptedException {
         if (outputByteBudget == Long.MAX_VALUE) {
-            return;
+            return false;
         }
-        while (!shuttingDown && pendingOutputBytes.get() > outputByteBudget) {
+        long expect = Math.max(0L, expectBytes);
+        long need = expect + outputSafetyBytes;
+        while (!shuttingDown) {
+            long buildActual = aggregateBuildActualBytes();
+            if (buildActual + need > allocLimit) {
+                throw new IllegalStateException(String.format(
+                        "HashJoin 构建表实际占用 %s，加上单页输出 %s 与瞬时余量 %s 已超过分配器上限 %s"
+                                + "（计划构建预算 %s）。Arrow 变长列按 2 的幂扩容，实占可比逻辑估算大近一倍；"
+                                + "说明 build 侧数据量超出规划 —— 可让该 join 改走可溢出的排序归并"
+                                + "（query.join.algorithm=sort_merge），或调大 Worker 堆外内存 / 调小 query.slot.memory",
+                        formatBytes(buildActual), formatBytes(expect), formatBytes(outputSafetyBytes),
+                        formatBytes(allocLimit), formatBytes(memoryLimit)));
+            }
+            long used = allocator.getAllocatedMemory();
+            long inFlight = inFlightAssemblyBytes.get();
+            if (pendingOutputBytes.get() <= outputByteBudget && used + inFlight + need <= allocLimit) {
+                if (inFlightAssemblyBytes.compareAndSet(inFlight, inFlight + expect)) {
+                    return true;
+                }
+                continue;   // 并发抢在制额度：按最新读数重判
+            }
             Thread.sleep(5);
         }
+        return false;   // 关闭中：收尾窗口直接组装，不再等额度
     }
 
     private void closeHeldPages(PartitionJoin j) {
@@ -879,13 +962,13 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
             batchBytes += rightAvgBytes;
             if (batch.size() >= JOIN_SEND_BATCH_SIZE || batchBytes >= BatchLimits.batchBytes()) {
                 List<int[]> page = new ArrayList<>(batch);
-                assembleAndEnqueue(j, () -> assembleUnmatched(j, page));
+                assembleAndEnqueue(j, batchBytes, () -> assembleUnmatched(j, page));
                 batch.clear();
                 batchBytes = 0;
             }
         }
         if (!batch.isEmpty()) {
-            assembleAndEnqueue(j, () -> assembleUnmatched(j, batch));
+            assembleAndEnqueue(j, batchBytes, () -> assembleUnmatched(j, batch));
         }
     }
 

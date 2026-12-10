@@ -254,6 +254,41 @@ public class JoinHashTable extends RowHashTable {
         return total;
     }
 
+    /**
+     * <b>实际已分配</b>内存（Arrow buffer 容量口径 + Java 堆侧数组）——与
+     * {@link #estimateMemoryBytes()} 的「按行数逻辑估算」相对，这里读的是真实的 buffer 容量。
+     *
+     * <p>为什么需要实占口径：Arrow 变长列按 2 的幂扩容、realloc 时新旧 buffer 短暂并存，同一份数据的
+     * 实际容量可比逻辑估算大出近一倍。节点不可溢写台账与输出组装闸门若按逻辑估算做预算，会在
+     * 「每个构建表都合规」的前提下合账吃满共享根（生产实测：构建预算 312MB，分配器实占 1.11GB 时
+     * 在下游 Filter 的 128KB 拷贝处抛 Arrow OOM）。</p>
+     */
+    public long actualMemoryBytes() {
+        long total = 0L;
+        for (FieldVector vec : keyVectors) total += allocatedVectorBytes(vec);
+        if (buildVectors != null) {
+            for (FieldVector vec : buildVectors) total += allocatedVectorBytes(vec);
+        }
+        total += (long) buckets.length * Integer.BYTES;
+        total += (long) rowHashes.length * Integer.BYTES;
+        total += (long) groupHead.length * Integer.BYTES;
+        total += (long) groupTail.length * Integer.BYTES;
+        total += (long) nextRow.length * Integer.BYTES;
+        return total;
+    }
+
+    /** 单列（含嵌套子向量）已分配的 buffer 容量合计。 */
+    private static long allocatedVectorBytes(FieldVector vec) {
+        long total = 0L;
+        for (org.apache.arrow.memory.ArrowBuf buf : vec.getBuffers(false)) {
+            total += buf.capacity();
+        }
+        for (FieldVector child : vec.getChildrenFromFields()) {
+            total += allocatedVectorBytes(child);
+        }
+        return total;
+    }
+
     // ==================== 生命周期 ====================
 
     @Override
