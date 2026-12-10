@@ -36,6 +36,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.zip.Deflater;
+import java.util.zip.DeflaterOutputStream;
+import java.util.zip.InflaterInputStream;
 
 /**
  * <b>物化 CTE 的读取连接器</b> —— 让经 Master 物化的多引用 CTE 也能被 join / 聚合 / 窗口的
@@ -138,6 +141,67 @@ public final class MaterializedCteConnector implements DojaoConnector {
         }
     }
 
+    /**
+     * wire 载荷压缩魔数（"DJCP"）。未压缩的 Arrow IPC stream 以 {@code 0xFFFFFFFF} 续块标记
+     * 或 EOS 开头，不会与 ASCII 魔数混淆；解包端据此区分「压缩载荷 / 原始载荷」（旧载荷、
+     * 压缩无收益时的回退、跨版本兼容都走原始路径）。
+     */
+    private static final byte[] PACK_MAGIC = {'D', 'J', 'C', 'P'};
+
+    /** 压缩用最快档：编码耗时几乎不变，IPC 里的重复字符串/偏移/有效性位图仍能大幅缩小。 */
+    private static final int PACK_LEVEL = Deflater.BEST_SPEED;
+
+    /**
+     * 把 IPC stream 原始字节压成 wire 载荷（魔数 + zlib 流）。
+     *
+     * <p>载荷在 Master 堆上常驻到查询结束，还要进片段 proto、过网络 —— 压缩同时降低堆占用、
+     * 序列化开销与带宽。压缩后不更小（小页 / 高熵数据）时回退原文，零收益不付出解压成本；
+     * 压缩自身异常也回退原文（正确性优先，语义不变）。</p>
+     */
+    static byte[] packPayload(byte[] raw) {
+        if (raw.length == 0) {
+            return raw;
+        }
+        Deflater deflater = new Deflater(PACK_LEVEL);
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(Math.max(64, raw.length / 2));
+            bos.write(PACK_MAGIC, 0, PACK_MAGIC.length);
+            try (DeflaterOutputStream dos = new DeflaterOutputStream(bos, deflater, 64 * 1024)) {
+                dos.write(raw);
+            }
+            byte[] packed = bos.toByteArray();
+            return packed.length < raw.length + PACK_MAGIC.length ? packed : raw;
+        } catch (IOException e) {
+            return raw;
+        } finally {
+            deflater.end();
+        }
+    }
+
+    /** 是否为压缩载荷（魔数识别）。 */
+    static boolean isPackedPayload(byte[] payload) {
+        if (payload == null || payload.length <= PACK_MAGIC.length) {
+            return false;
+        }
+        for (int i = 0; i < PACK_MAGIC.length; i++) {
+            if (payload[i] != PACK_MAGIC[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 解包 wire 载荷：带魔数 → 解压；否则原样返回（旧载荷 / 未压缩回退）。 */
+    static byte[] unpackPayload(byte[] payload) throws IOException {
+        if (!isPackedPayload(payload)) {
+            return payload;
+        }
+        try (InflaterInputStream in = new InflaterInputStream(
+                new ByteArrayInputStream(payload, PACK_MAGIC.length, payload.length - PACK_MAGIC.length))) {
+            return in.readAllBytes();
+        }
+    }
+
     /** 读一个单批 Arrow 文件并重编码成 Arrow IPC <b>stream</b> 字节（自描述、无需 seek）。 */
     static byte[] encodeFile(Path file) throws IOException {
         BufferAllocator tmp = NodeMemory.shared()
@@ -230,12 +294,13 @@ public final class MaterializedCteConnector implements DojaoConnector {
         }
     }
 
-    /** 解码一个 Arrow stream 载荷为一个页（拷贝到进程级 wire 分配器）。 */
+    /** 解码一个 Arrow stream 载荷为一个页（拷贝到进程级 wire 分配器；压缩载荷先解包）。 */
     private static Page decodePayload(byte[] payload, ReadRequest request) throws IOException {
+        byte[] raw = unpackPayload(payload);
         BufferAllocator tmp = NodeMemory.shared()
                 .newOperatorAllocator("cte-decode", ResourceConfig.queryDirectLimit());
         VectorSchemaRoot copied = null;
-        try (ArrowStreamReader reader = new ArrowStreamReader(new ByteArrayInputStream(payload), tmp)) {
+        try (ArrowStreamReader reader = new ArrowStreamReader(new ByteArrayInputStream(raw), tmp)) {
             if (!reader.loadNextBatch()) {
                 return Page.eof();
             }

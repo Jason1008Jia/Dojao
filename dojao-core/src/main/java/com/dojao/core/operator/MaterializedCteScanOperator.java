@@ -52,7 +52,7 @@ public final class MaterializedCteScanOperator extends AbstractMeasurableOperato
     private static final AtomicInteger SPILL_ROOT_SEQUENCE = new AtomicInteger();
 
     /**
-     * 进程级 wire 载荷台账：所有 {@link Store} 缓存的载荷字节合计，受
+     * 进程级 wire 载荷占用计数器：所有 {@link Store} 缓存的载荷字节合计，受
      * {@link ResourceConfig#cteWireTotalMaxBytes()} 约束。单个 Store 的上限挡不住
      * 「多条派生体各自在限内、合计远超 Master 堆」—— 2026-12-10 生产事故即 3 个物化体
      * 合计约 455MiB（两条内容相同的 132MB 载荷被并行编码）把 1g Master 堆顶爆。
@@ -196,7 +196,7 @@ public final class MaterializedCteScanOperator extends AbstractMeasurableOperato
         private int wireEncodeCount;
         /** 载荷总字节数（超限判定与遥测）。 */
         private long wirePayloadBytes;
-        /** 本 Store 在进程级台账里持有的字节（release 时退回；编码失败时在 catch 里退回）。 */
+        /** 本 Store 在进程级占用计数器里持有的字节（release 时退回；编码失败时在 catch 里退回）。 */
         private long ledgerBytes;
         /** EXPLAIN 里查询体明细只展开一次（其余引用点指回首个节点），避免「看起来又扫了 N 次」。 */
         private boolean bodyShown;
@@ -294,7 +294,7 @@ public final class MaterializedCteScanOperator extends AbstractMeasurableOperato
             }
         }
 
-        /** 进程级 wire 载荷台账当前持有字节数（探针 / 遥测）。 */
+        /** 进程级 wire 载荷占用计数器当前持有字节数（探针 / 遥测）。 */
         static long wireHeldBytes() {
             return WIRE_HELD_BYTES.get();
         }
@@ -354,7 +354,7 @@ public final class MaterializedCteScanOperator extends AbstractMeasurableOperato
          * <p>多个引用点共享同一份编码结果 —— 旧实现在每个引用点都重读并重编码全部文件，
          * N 个引用即 N 倍 CPU / 内存峰值。两道闸都是直接失败（不静默回退）：单体超过
          * {@code query.cte.wire.maxBytes}；进程内所有物化体合计超过
-         * {@code query.cte.wire.totalMaxBytes}（台账在 {@link #WIRE_HELD_BYTES}，
+         * {@code query.cte.wire.totalMaxBytes}（计数器在 {@link #WIRE_HELD_BYTES}，
          * release 时退回）。</p>
          */
         public List<byte[]> wirePayloads() throws Exception {
@@ -420,14 +420,18 @@ public final class MaterializedCteScanOperator extends AbstractMeasurableOperato
                 long max = ResourceConfig.cteWireMaxBytes();
                 long totalBudget = ResourceConfig.cteWireTotalMaxBytes();
                 long total = 0L;
+                long rawTotal = 0L;
                 long acquired = 0L;
                 List<byte[]> out = new ArrayList<>(fs.size());
                 try {
                     for (Path file : fs) {
-                        byte[] payload = MaterializedCteConnector.encodeFile(file);
-                        if (payload.length == 0) {
+                        byte[] raw = MaterializedCteConnector.encodeFile(file);
+                        if (raw.length == 0) {
                             continue;
                         }
+                        rawTotal += raw.length;
+                        // 压缩后再入账 / 缓存 / 随切片下发（IPC 字节重复度高，压缩收益大）。
+                        byte[] payload = MaterializedCteConnector.packPayload(raw);
                         total += payload.length;
                         if (max > 0 && total > max) {
                             throw new IllegalStateException("物化 CTE 载荷超过上限（" + name + "）："
@@ -457,8 +461,9 @@ public final class MaterializedCteScanOperator extends AbstractMeasurableOperato
                 wirePayloadBytes = total;
                 ledgerBytes = acquired;
                 wirePayloads = List.copyOf(out);
-                System.err.printf("[MaterializedCte] %s 载荷编码完成 payloads=%d bytes=%d 进程台账=%d 耗时=%dms%n",
-                        name, out.size(), total, WIRE_HELD_BYTES.get(), (System.nanoTime() - t0) / 1_000_000L);
+                System.err.printf("[MaterializedCte] %s 载荷编码完成 payloads=%d bytes=%d（压缩前=%d）进程已占用=%d 字节 耗时=%dms%n",
+                        name, out.size(), total, rawTotal, WIRE_HELD_BYTES.get(),
+                        (System.nanoTime() - t0) / 1_000_000L);
                 return wirePayloads;
             }
         }
