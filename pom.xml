@@ -597,18 +597,15 @@
 
     <!--
         dojao-dist 被 .gitignore 忽略，只在本地/发布机上存在。
-        用「文件存在时自动激活」的 profile 把它挂进 reactor：
-          - 本地有 dojao-dist/pom.xml 时，根目录 `mvn -DskipTests install` 会一并生成总包；
-          - 干净 clone / CI 没有该目录，profile 不激活，构建不受影响。
+        该 profile 不按「文件存在」自动激活：本地 dojao-dist 的父版本随分支而异
+        （master=0.1.0 / dev/0.2=0.2.0-SNAPSHOT），自动激活会使另一分支的普通构建
+        在扫描工程阶段直接失败。需要打总包时显式指定：
+          mvn -Plocal-dist -DskipTests install
+        未指定 -Plocal-dist 的构建不会读取 dojao-dist/pom.xml。
     -->
     <profiles>
         <profile>
             <id>local-dist</id>
-            <activation>
-                <file>
-                    <exists>${basedir}/dojao-dist/pom.xml</exists>
-                </file>
-            </activation>
             <modules>
                 <module>dojao-dist</module>
             </modules>
