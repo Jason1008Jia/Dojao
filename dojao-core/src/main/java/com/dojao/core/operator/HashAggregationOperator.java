@@ -92,7 +92,7 @@ public class HashAggregationOperator extends AbstractSpillableOperator<Slot> imp
     private final boolean collectSpillMode;
 
     /**
-     * 聚合输入列「数据确认」规范类型台账：全 NULL 首见页的类型只是猜测，带值页确认后升级；
+     * 聚合输入列「数据确认」规范类型登记表：全 NULL 首见页的类型只是猜测，带值页确认后升级；
      * 已确认类型之间无法无损合并 → 响亮失败。Phase 2 输出列 / 归并压缩中间文件都以它为准，
      * 不再信任「首个溢写文件」的状态列类型。
      */

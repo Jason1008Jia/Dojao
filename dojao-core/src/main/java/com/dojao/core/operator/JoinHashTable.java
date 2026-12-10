@@ -259,8 +259,8 @@ public class JoinHashTable extends RowHashTable {
      * {@link #estimateMemoryBytes()} 的「按行数逻辑估算」相对，这里读的是真实的 buffer 容量。
      *
      * <p>为什么需要实占口径：Arrow 变长列按 2 的幂扩容、realloc 时新旧 buffer 短暂并存，同一份数据的
-     * 实际容量可比逻辑估算大出近一倍。节点不可溢写台账与输出组装闸门若按逻辑估算做预算，会在
-     * 「每个构建表都合规」的前提下合账吃满共享根（生产实测：构建预算 312MB，分配器实占 1.11GB 时
+     * 实际容量可比逻辑估算大出近一倍。节点不可溢写预约计数器与输出组装闸门若按逻辑估算做预算，会在
+     * 「每个构建表都合规」的前提下合计吃满共享根（生产实测：构建预算 312MB，分配器实占 1.11GB 时
      * 在下游 Filter 的 128KB 拷贝处抛 Arrow OOM）。</p>
      */
     public long actualMemoryBytes() {

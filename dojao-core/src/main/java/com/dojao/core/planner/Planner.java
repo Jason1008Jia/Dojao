@@ -7018,7 +7018,7 @@ public final class Planner {
      * <p>两条约束取小：</p>
      * <ul>
      *   <li><b>实际余量</b> = {@code directBudgetBytes - directUsedBytes}：Arrow 共享根此刻真正还能分配的字节数；</li>
-     *   <li><b>承诺余量</b> = {@code directReserveBudgetBytes - directReservedBytes}：不可溢写预约台账
+     *   <li><b>承诺余量</b> = {@code directReserveBudgetBytes - directReservedBytes}：不可溢写预约计数器
      *       （{@code NodeMemory.reserveNonSpillable}）还能承诺多少 —— 已被在跑 HashJoin 构建表预订的内存，
      *       就算此刻还没分配完，也不该被规划当成本查询的可乘之机。</li>
      * </ul>

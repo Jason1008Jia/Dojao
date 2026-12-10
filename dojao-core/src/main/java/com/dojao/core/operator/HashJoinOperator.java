@@ -141,8 +141,8 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
      * {@link JoinHashTable#actualMemoryBytes()}；分区线程各自写自己的槽位）。
      *
      * <p>增量预约必须按实占而不按 {@link JoinHashTable#estimateMemoryBytes()} 的逻辑估算：Arrow 按
-     * 2 的幂扩容，实际容量可比估算大出近一倍 —— 按估算预约等于把节点台账算虚，兄弟片段据此误判
-     * 「还有余量」，合账时撞满共享根（生产事故：Filter 拷贝 128KB 时 Arrow OOM，叶子已占 1.11GB）。</p>
+     * 2 的幂扩容，实际容量可比估算大出近一倍 —— 按估算预约等于把节点预约计数器算虚，兄弟片段据此误判
+     * 「还有余量」，合计时撞满共享根（生产事故：Filter 拷贝 128KB 时 Arrow OOM，叶子已占 1.11GB）。</p>
      */
     private final AtomicLong[] partitionBuildActual;
     /** 本算子分配器上限（字节）；0 = 无上限（离线探针 / 未设限），不做实占闸。 */
@@ -500,12 +500,12 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
      * 增量取得构建表预约：目标 = {@code min(buildReserveCeiling, 实占 + max(实占/4, 1MB))}。
      *
      * <p>构建开始前没有可靠预期（build 页随 shuffle 到达），故按<b>实占</b>（{@link #partitionBuildActual}，
-     * Arrow buffer 容量口径）逐步取得；25%/1MB 的增长余量避免每插一页都来排队。余量不足时在节点台账上
+     * Arrow buffer 容量口径）逐步取得；25%/1MB 的增长余量避免每插一页都来排队。余量不足时在节点预约计数器上
      * 有界等待（query.memory.waitMaxMs，默认 1 分钟），超时抛
      * {@link NodeMemory.ReservationTimeoutException}——构建线程失败、查询响亮失败、节点存活。</p>
      *
      * <p>上限 {@link #buildReserveCeiling}（= 分配器上限 − 输出预算）：Arrow 实占可比计划 memoryLimit
-     * 大近一倍，若仍按 memoryLimit 封顶，台账会在最吃紧的时候少记真实占用，兄弟片段据此继续放进来
+     * 大近一倍，若仍按 memoryLimit 封顶，计数器会在最吃紧的时候少记真实占用，兄弟片段据此继续放进来
      * —— 宁可有界等待 / 超时响亮失败，也不让共享根被捂到 OOM。</p>
      */
     private void ensureBuildReserved(long needBytes) throws InterruptedException {
@@ -717,9 +717,9 @@ public class HashJoinOperator extends AbstractMeasurableOperator implements Expl
                             "HashJoin partition %d build side too large: %s exceeds per-partition budget %s",
                             j.pid, formatBytes(mem), formatBytes(memBudget)));
                 }
-                // 节点级不可溢写台账：按全算子<b>实占</b>增量预约（余量不足时有界等待，超时响亮失败）。
-                // 放在 build 守卫之后：守卫按计划的逻辑预算硬顶，台账负责「多个构建表合账不超共享根」——
-                // 判据必须用 Arrow 容量实占（2 次幂扩容，可比逻辑估算大近一倍），否则台账算虚、
+                // 节点级不可溢写预约计数器：按全算子<b>实占</b>增量预约（余量不足时有界等待，超时响亮失败）。
+                // 放在 build 守卫之后：守卫按计划的逻辑预算硬顶，计数器负责「多个构建表合计不超共享根」——
+                // 判据必须用 Arrow 容量实占（2 次幂扩容，可比逻辑估算大近一倍），否则计数器算虚、
                 // 兄弟片段继续放行，最终在共享根最后 1KB 处随机 OOM。
                 partitionBuildActual[j.pid].set(j.table.actualMemoryBytes());
                 ensureBuildReserved(aggregateBuildActualBytes());

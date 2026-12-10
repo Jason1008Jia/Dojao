@@ -35,7 +35,7 @@ import java.util.List;
  * @param processRssBytes  本进程常驻内存 RSS（Linux {@code /proc/self/status} 的 VmRSS；取不到为 0）
  * @param netRxBytes       网络命名空间累计接收字节（Linux {@code /proc/net/dev} 各非回环接口 rx 之和；非 Linux 为 0）
  * @param netTxBytes       网络命名空间累计发送字节（Linux {@code /proc/net/dev} 各非回环接口 tx 之和；非 Linux 为 0）
- * @param directReservedBytes      不可溢写预约台账已承诺字节（{@link NodeMemory#reservedBytes()}；旧心跳缺省 0）
+ * @param directReservedBytes      不可溢写预约计数器已承诺字节（{@link NodeMemory#reservedBytes()}；旧心跳缺省 0）
  * @param directReserveBudgetBytes 预约承诺上限（{@link NodeMemory#reservationBudgetBytes()}；
  *                                 {@code ≤ 0} = 未知（旧 Worker 心跳无该字段），规划期不参与封顶）
  * @author jiaxin
@@ -119,7 +119,7 @@ public record ResourceSummary(int cpuCores, int cpuUsagePct, long totalMemoryByt
         NodeMemory nm = NodeMemory.shared();
         long directUsed = nm.allocatedBytes();
         long directBudget = nm.budgetBytes();
-        // 不可溢写预约台账：Master 规划期据此扣减「在跑查询承诺」，避免在已被预订的内存上再选 HASH。
+        // 不可溢写预约计数器：Master 规划期据此扣减「在跑查询承诺」，避免在已被预订的内存上再选 HASH。
         long directReserved = nm.reservedBytes();
         long directReserveBudget = nm.reservationBudgetBytes();
         List<AllocatorUsage> allocators = nm.snapshot();
