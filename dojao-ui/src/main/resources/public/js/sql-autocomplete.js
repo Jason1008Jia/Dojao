@@ -47,8 +47,15 @@ var acMirrorKey = '';         // 镜像已拷贝的排版度量指纹
 var acMeta = null;            // { catalogs, schemas{cat:[s]}, tables{cat|s:[t]}, columns{cat|s|t:[col]}, functions:[{name,source,kind,backend,detail}] }
 /** 元数据里的表扁平索引（加载一次算好，补全时不再每次 split/join 几千个 key）。 */
 var acTableIndex = null;
+/** 小写全名（catalog.schema.table）→ 列索引键：acFindColumnsKey 的 O(1) 快速路径。 */
+var acColumnsLowerIndex = null;
 var acMetaLoading = false;
 var acMetaFailed = false;
+/** 引用表字段的按需补拉：targetKey → 最近一次发起/失败时间；targetKey → 在途标记。 */
+var acColFetchTried = {};
+var acColFetchInflight = {};
+/** 当前这次补全是否在等引用表字段补拉回来（回来后自动重弹）。 */
+var acRefWaiting = false;
 /** 整树预取中的共享 Promise（补全与 catalog 搜索同时触发时只拉一次）。 */
 var acMetaPromise = null;
 
@@ -62,8 +69,8 @@ function bindSqlAutocomplete() {
     input.addEventListener('input', function () { acOnInput(input); });
     input.addEventListener('keydown', function (e) { acOnKeydown(e, input); });
     // 失焦 / 编辑器自身滚动 → 收起（位置会失效）
-    input.addEventListener('blur', function () { acHide(); });
-    input.addEventListener('scroll', function () { acHide(); });
+    input.addEventListener('blur', function () { acRefWaiting = false; acHide(); });
+    input.addEventListener('scroll', function () { acRefWaiting = false; acHide(); });
 }
 
 function acOnInput(input) {
@@ -77,10 +84,11 @@ function acOnInput(input) {
 
 function acOnKeydown(e, input) {
     // Ctrl/⌘ + Enter = 运行：让给提交逻辑，顺手把补全收起（否则会盖在结果上）
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { acHide(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { acRefWaiting = false; acHide(); return; }
     // Ctrl/⌘ + Space：强制弹出（含默认被系统输入法占用的情况，先 preventDefault）
     if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === ' ' || e.code === 'Space')) {
         e.preventDefault();
+        acRefWaiting = false;
         acHide();
         acMaybeShow(input, true);
         return;
@@ -95,6 +103,7 @@ function acOnKeydown(e, input) {
         acAccept();
     } else if (e.key === 'Escape') {
         e.preventDefault();
+        acRefWaiting = false;
         acHide();
     }
 }
@@ -110,6 +119,7 @@ function acOnKeydown(e, input) {
 function acMaybeShow(input, force) {
     if (!input) input = document.getElementById('query-input');
     if (!input) return;
+    acRefWaiting = false;   // 本次重算；引用表缺字段时 acEnsureRefColumns 会重新置位
     if (!force && document.activeElement !== input) { acHide(); return; }
     if (input.selectionStart !== input.selectionEnd) { acHide(); return; }   // 有选区不补全
 
@@ -192,7 +202,7 @@ var AC_REF_RE = /\b(?:from|join|into|update)\s+([A-Za-z_][\w$]*(?:\.[A-Za-z_][\w
  * 用于「输入 `u.` 弹出 users 的字段」与默认上下文里只列相关表的字段。
  */
 function acTableRefs(value) {
-    var refs = { aliasMap: {}, tableKeys: [] };
+    var refs = { aliasRefs: {}, tableKeys: [], refs: [] };
     if (!acMeta) return refs;
     AC_REF_RE.lastIndex = 0;
     var m;
@@ -200,12 +210,17 @@ function acTableRefs(value) {
         var path = m[1];
         var alias = m[2];
         var key = acFindColumnsKey(path);
-        if (alias && !SQL_KEYWORDS.hasOwnProperty(alias.toUpperCase())) {
-            if (key) refs.aliasMap[alias.toLowerCase()] = key;
-        } else if (!alias) {
+        var entry = { path: path, key: key };
+        refs.refs.push(entry);
+        // 正则的别名组会把「from t where」里的 where 也吃进来 —— 关键字不算别名，
+        // 此时按「无别名」登记表名本身，免得 `t.` 只能靠后缀匹配撞到别的 schema 里的同名表。
+        var aliasIsKeyword = alias && SQL_KEYWORDS.hasOwnProperty(alias.toUpperCase());
+        if (alias && !aliasIsKeyword) {
+            refs.aliasRefs[alias.toLowerCase()] = entry;
+        } else {
             var last = path.split('.').pop();
-            if (key && !SQL_KEYWORDS.hasOwnProperty(last.toUpperCase())) {
-                refs.aliasMap[last.toLowerCase()] = key;
+            if (!SQL_KEYWORDS.hasOwnProperty(last.toUpperCase())) {
+                refs.aliasRefs[last.toLowerCase()] = entry;
             }
         }
         if (key && refs.tableKeys.indexOf(key) < 0) refs.tableKeys.push(key);
@@ -213,16 +228,25 @@ function acTableRefs(value) {
     return refs;
 }
 
+/** 建/重建「小写全名 → 列索引键」快速路径索引。 */
+function acBuildColumnsLowerIndex(meta) {
+    var idx = {};
+    if (!meta || !meta.columns) return idx;
+    Object.keys(meta.columns).forEach(function (k) {
+        idx[k.split(AC_SEP).join('.').toLowerCase()] = k;
+    });
+    return idx;
+}
+
 /** catalog.schema.table（大小写不敏感）→ 元数据列索引键 "c\u0001s\u0001t"；先精确、后后缀匹配。 */
 function acFindColumnsKey(path) {
     if (!acMeta) return null;
     var q = path.toLowerCase();
+    if (!acColumnsLowerIndex) acColumnsLowerIndex = acBuildColumnsLowerIndex(acMeta);
+    var exact = acColumnsLowerIndex[q];
+    if (exact) return exact;
     var keys = Object.keys(acMeta.columns);
-    var i;
-    for (i = 0; i < keys.length; i++) {
-        if (keys[i].split(AC_SEP).join('.').toLowerCase() === q) return keys[i];
-    }
-    for (i = 0; i < keys.length; i++) {
+    for (var i = 0; i < keys.length; i++) {
         var full = keys[i].split(AC_SEP).join('.').toLowerCase();
         if (full.length > q.length && full.charAt(full.length - q.length - 1) === '.'
                 && full.slice(-q.length) === q) return keys[i];
@@ -249,6 +273,97 @@ function acFindCatalogOfSchema(schemaLower) {
 }
 
 /**
+ * 把 SQL 里写的表路径（table / schema.table / catalog.schema.table）解析成可请求列信息的
+ * {cat, schema, table}；名字按元数据大小写归一，元数据里没有时保留原样（视图 / 预取遗漏的表）。
+ */
+function acResolveTableTarget(path) {
+    if (!acMeta || !path) return null;
+    var parts = path.split('.');
+    function pickCI(arr, name) { return acFindCI(arr || [], name.toLowerCase()) || name; }
+    if (parts.length >= 3) {
+        var cat = pickCI(acMeta.catalogs, parts[0]);
+        var sch = pickCI(acMeta.schemas ? acMeta.schemas[cat] : null, parts[1]);
+        return { cat: cat, schema: sch, table: parts[2] };
+    }
+    var keys = Object.keys(acMeta.tables || {});
+    var i, kp, list, hit;
+    if (parts.length === 2) {
+        for (i = 0; i < keys.length; i++) {
+            kp = keys[i].split(AC_SEP);
+            if (kp.length !== 2 || kp[1].toLowerCase() !== parts[0].toLowerCase()) continue;
+            list = acMeta.tables[keys[i]] || [];
+            hit = acFindCI(list, parts[1].toLowerCase());
+            if (hit) return { cat: kp[0], schema: kp[1], table: hit };
+        }
+        var catOf = acFindCatalogOfSchema(parts[0].toLowerCase());
+        if (!catOf) return null;
+        var schName = acFindCI((acMeta.schemas || {})[catOf] || [], parts[0].toLowerCase());
+        return schName ? { cat: catOf, schema: schName, table: parts[1] } : null;
+    }
+    if (parts.length === 1) {
+        for (i = 0; i < keys.length; i++) {
+            kp = keys[i].split(AC_SEP);
+            if (kp.length !== 2) continue;
+            list = acMeta.tables[keys[i]] || [];
+            hit = acFindCI(list, parts[0].toLowerCase());
+            if (hit) return { cat: kp[0], schema: kp[1], table: hit };
+        }
+    }
+    return null;
+}
+
+/** 把补拉到的字段写回元数据缓存（字段键 / 表索引 / 快速路径索引同步更新）。 */
+function acRegisterTableColumns(cat, schema, table, cols) {
+    if (!acMeta) return;
+    var key = cat + AC_SEP + schema + AC_SEP + table;
+    acMeta.columns[key] = cols;
+    if (!acMeta.tables) acMeta.tables = {};
+    var tk = cat + AC_SEP + schema;
+    if (!acMeta.tables[tk]) acMeta.tables[tk] = [];
+    if (acMeta.tables[tk].indexOf(table) < 0) acMeta.tables[tk].push(table);
+    if (!acColumnsLowerIndex) acColumnsLowerIndex = acBuildColumnsLowerIndex(acMeta);
+    acColumnsLowerIndex[key.split(AC_SEP).join('.').toLowerCase()] = key;
+    if (!acTableIndex) acTableIndex = acBuildTableIndex(acMeta);
+    var full = cat + '.' + schema + '.' + table;
+    for (var i = 0; i < acTableIndex.length; i++) {
+        if (acTableIndex[i].full === full) return;
+    }
+    acTableIndex.push({ cat: cat, schema: schema, name: table, full: full });
+}
+
+/**
+ * 引用表在元数据里没有字段（视图没被 listTables 列举 / 整树预取个别请求失败 / 新建表）时，
+ * 按需直接请求该表的字段接口补回缓存；成功后重算当前补全弹窗。
+ */
+function acEnsureRefColumns(ref) {
+    if (!acMeta || !ref || !ref.path) return;
+    var target = acResolveTableTarget(ref.path);
+    if (!target) return;
+    var key = target.cat + AC_SEP + target.schema + AC_SEP + target.table;
+    if (acMeta.columns[key] && acMeta.columns[key].length) return;
+    if (acColFetchInflight[key]) { acRefWaiting = true; return; }
+    var now = Date.now();
+    if (acColFetchTried[key] && now - acColFetchTried[key] < 15000) return;
+    acColFetchTried[key] = now;
+    acColFetchInflight[key] = true;
+    acRefWaiting = true;
+    httpGet('/api/metadata/catalogs/' + encodeURIComponent(target.cat)
+            + '/schemas/' + encodeURIComponent(target.schema)
+            + '/tables/' + encodeURIComponent(target.table) + '/columns')
+        .then(function (cd) {
+            delete acColFetchInflight[key];
+            var cols = (cd && cd.columns) || [];
+            if (!cols.length || !acMeta) return;
+            acRegisterTableColumns(target.cat, target.schema, target.table, cols);
+            var input = document.getElementById('query-input');
+            if (acRefWaiting && input && document.activeElement === input) {
+                acMaybeShow(input, false);
+            }
+        })
+        .catch(function () { delete acColFetchInflight[key]; });
+}
+
+/**
  * 判定当前补全场景。
  *
  * <p>kind ∈ default（关键字+函数+表+相关列）/ table / column / schema / metadata（限定符识别不出）。</p>
@@ -260,15 +375,23 @@ function acContext(input) {
     var ctx = {
         start: tok.start, end: caret, word: tok.word, qualifier: tok.qualifier,
         kind: 'default', columnsKey: null, qualified: false, pathCat: null, pathSchema: null,
-        refs: acTableRefs(value)
+        ref: null, refs: acTableRefs(value)
     };
 
     if (tok.qualifier) {
         var q = tok.qualifier.toLowerCase();
-        // ① 别名 / 表名 → 该表字段
-        if (ctx.refs.aliasMap[q]) { ctx.kind = 'column'; ctx.columnsKey = ctx.refs.aliasMap[q]; return ctx; }
-        var key = acFindColumnsKey(tok.qualifier);
-        if (key) { ctx.kind = 'column'; ctx.columnsKey = key; return ctx; }
+        // ① 别名 / 表名 → 该表字段（元数据里没字段时由 acBuildItems 按需补拉）
+        var aliasRef = ctx.refs.aliasRefs[q];
+        if (!aliasRef && acMeta) {
+            var key = acFindColumnsKey(tok.qualifier);
+            if (key) aliasRef = { path: tok.qualifier, key: key };
+        }
+        if (aliasRef) {
+            ctx.kind = 'column';
+            ctx.columnsKey = aliasRef.key;
+            ctx.ref = aliasRef;
+            return ctx;
+        }
         // ② 元数据路径 → 下一级
         if (acMeta) {
             var parts = q.split('.');
@@ -292,6 +415,13 @@ function acContext(input) {
                         return ctx;
                     }
                 }
+            }
+            // ③ 完整的 schema.table / catalog.schema.table（元数据没收录的表，如视图）：按字段场景按需补拉
+            if (tok.qualifier.indexOf('.') > 0 && acResolveTableTarget(tok.qualifier)) {
+                ctx.kind = 'column';
+                ctx.columnsKey = null;
+                ctx.ref = { path: tok.qualifier, key: null };
+                return ctx;
             }
         }
         ctx.kind = 'metadata';   // 有 `.` 但认不出 → 只给元数据类，不给关键字
@@ -334,10 +464,14 @@ function acBuildItems(ctx) {
         }
     }
 
-    if (ctx.kind === 'column' && ctx.columnsKey && acMeta) {
-        (acMeta.columns[ctx.columnsKey] || []).forEach(function (c) {
+    if (ctx.kind === 'column' && acMeta) {
+        var colKey = ctx.columnsKey || (ctx.ref ? ctx.ref.key : null);
+        var colList = colKey ? (acMeta.columns[colKey] || []) : [];
+        colList.forEach(function (c) {
             add(c.name, 'column', c.dataType || '');
         });
+        // 引用的表在元数据里还没字段（视图 / 预取遗漏）→ 按需补拉，回来重弹
+        if (!colList.length && ctx.ref) acEnsureRefColumns(ctx.ref);
     } else if (ctx.kind === 'table') {
         addTables(ctx.qualified ? ctx.pathCat : null, ctx.pathSchema, ctx.qualified);
     } else if (ctx.kind === 'schema') {
@@ -347,15 +481,20 @@ function acBuildItems(ctx) {
     } else if (ctx.kind === 'metadata') {
         addTables(null, null, true);
     } else {
-        // default：关键字 + 函数 + 表 + 查询里相关表的字段
-        acPushKeywords(out);
-        acPushFunctions(out);
+        // default：关键字 + 函数 + 表 + 查询里相关表的字段（全部走 add()，按已输入前缀过滤）
+        acPushKeywords(add);
+        acPushFunctions(add);
         addTables(null, null, false);
         if (acMeta) {
             (ctx.refs.tableKeys || []).forEach(function (k) {
                 (acMeta.columns[k] || []).forEach(function (c) {
                     add(c.name, 'column', c.dataType || '');
                 });
+            });
+            // 引用了但元数据里没字段的表（视图没被列举 / 预取失败）：按需补拉，回来重弹
+            (ctx.refs.refs || []).forEach(function (r) {
+                if (r.key && acMeta.columns[r.key] && acMeta.columns[r.key].length) return;
+                acEnsureRefColumns(r);
             });
         }
     }
@@ -382,23 +521,23 @@ function acBuildItems(ctx) {
     return uniq.slice(0, AC_MAX_ITEMS);
 }
 
-function acPushKeywords(out) {
+function acPushKeywords(add) {
     Object.keys(SQL_KEYWORDS).forEach(function (k) {
-        out.push({ text: k, kind: 'keyword', meta: '', insert: k, back: 0 });
+        add(k, 'keyword', '', k, 0);
     });
     AC_EXTRA_KEYWORDS.forEach(function (k) {
-        out.push({ text: k, kind: 'keyword', meta: '', insert: k, back: 0 });
+        add(k, 'keyword', '', k, 0);
     });
 }
 
-function acPushFunctions(out) {
+function acPushFunctions(add) {
     if (!acMeta) return;
     (acMeta.functions || []).forEach(function (f) {
         if (!f || !f.name) return;
         var meta = f.source === 'custom'
                 ? ('自定义' + (f.backend ? '·' + f.backend : ''))
                 : ('内置' + (f.kind === 'aggregate' ? '·聚合' : f.kind === 'window' ? '·窗口' : ''));
-        out.push({ text: f.name, kind: 'function', meta: meta, insert: f.name + '()', back: 1 });
+        add(f.name, 'function', meta, f.name + '()', 1);
     });
 }
 
@@ -416,6 +555,7 @@ function acAccept(index) {
     var caret = start + it.insert.length - (it.back || 0);
     try { input.setSelectionRange(caret, caret); } catch (e) { /* 忽略 */ }
 
+    acRefWaiting = false;
     acHide();
     acSkipNextInput = true;
     // 合成一条 input 事件：同时驱动高亮垫层重画（sql-highlight.js）与草稿记忆 + 撤销栈（dashboard.js）
@@ -435,18 +575,19 @@ function acEnsureMenu() {
         // 捕获阶段点别处 → 收起（点在菜单内则放过）
         document.addEventListener('mousedown', function (e) {
             if (acMenuEl && !acMenuEl.classList.contains('hidden')
-                    && !acMenuEl.contains(e.target)) acHide();
+                    && !acMenuEl.contains(e.target)) { acRefWaiting = false; acHide(); }
         }, true);
         document.addEventListener('keydown', function (e) {
-            if (e.key === 'Escape') acHide();
+            if (e.key === 'Escape') { acRefWaiting = false; acHide(); }
         });
-        window.addEventListener('resize', acHide);
+        window.addEventListener('resize', function () { acRefWaiting = false; acHide(); });
         // capture=true：编辑器是内层滚动容器，scroll 不冒泡到 window；菜单自身滚动不算
         window.addEventListener('scroll', function (e) {
             if (acMenuEl && e.target && acMenuEl.contains(e.target)) return;
+            acRefWaiting = false;
             acHide();
         }, true);
-        window.addEventListener('blur', acHide);
+        window.addEventListener('blur', function () { acRefWaiting = false; acHide(); });
     }
     return acMenuEl;
 }
@@ -655,6 +796,7 @@ function sqlMetadataReady() {
     acMetaPromise = acFetchAll().then(function (meta) {
         acMeta = meta;
         acTableIndex = acBuildTableIndex(meta);
+        acColumnsLowerIndex = acBuildColumnsLowerIndex(meta);
         acMetaLoading = false;
         acMetaPromise = null;
         // 弹窗在等元数据 → 就绪后原地补弹一次
@@ -736,6 +878,10 @@ function acFetchAll() {
 function invalidateSqlMetadata() {
     acMeta = null;
     acTableIndex = null;
+    acColumnsLowerIndex = null;
+    acColFetchTried = {};
+    acColFetchInflight = {};
+    acRefWaiting = false;
     acMetaFailed = false;
     acMetaLoading = false;
     acMetaPromise = null;
