@@ -123,8 +123,8 @@ public final class ExprTypeInference {
             // 数组返回函数：子列恒为 Utf8（元素 Field 由 toField 补齐）
             case "split", "from_str_to_array", "json_array_explode",
                  "json_array_explode_with_separator", "array_prefix" -> ArrowType.List.INSTANCE;
-            // 数组长度 → BIGINT（字符串长度 length 同口径，见 ExprBuiltins.length）
-            case "size" -> INT64;
+            // 数组长度 / 元素位置 → BIGINT（字符串长度 length 同口径，见 ExprBuiltins.length）
+            case "size", "array_contains" -> INT64;
             // ★兜底消费 ExprEvaluator 的运行期分类表：to_date / upper / trim / date_add 等
             //   返回字符串类别的函数此前不在本表 → 推断 null → CaseProject 落「按页实际值猜型」
             //   的兜底路径（全 NULL 首见页猜 Float8、字符串页猜 Utf8，列型跨页漂移）。这里统一

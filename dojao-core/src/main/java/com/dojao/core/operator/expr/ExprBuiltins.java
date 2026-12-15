@@ -46,7 +46,8 @@ public final class ExprBuiltins {
             "json_array_explode",                    // JSON 数组文本 + 字段名 → 字段值数组
             "json_array_explode_with_separator",     // JSON 数组 + 分隔符 + 多 key → 拼接字符串数组
             "array_prefix",                          // 数组每元素取前 N 段（不足 N 段的元素丢弃）→ 新数组
-            "size");                                 // 数组长度（字符串长度用 length）
+            "size",                                  // 数组长度（字符串长度用 length）
+            "array_contains");                       // 元素在数组中的位置（从 1 起；不存在 → 0）
 
     /**
      * split 的分隔符正则编译缓存：分隔符是「每行都传」的参数，逐行 {@code Pattern.compile} 在百万行
@@ -151,6 +152,21 @@ public final class ExprBuiltins {
                         "size 只用于数组（list/array）；字符串长度请用 length(...)，实得: "
                                 + args[0].getClass().getSimpleName());
             }
+            case "array_contains": {
+                // array_contains(array, value) —— 元素在数组中的下标 + 1（从 1 起）；
+                // 不存在 → 0；数组 / 元素为 NULL → NULL（与 size / array_prefix 的 NULL 传播一致）。
+                require(name, args, 2);
+                if (args[0] == null || args[1] == null) return null;
+                List<String> source = stringArrayArg(name, args[0]);
+                for (int i = 0; i < source.size(); i++) {
+                    String e = source.get(i);
+                    if (e == null) continue;             // NULL 元素不匹配（保留下标）
+                    if (ExprEvaluator.compare(ExprNode.Compare.Op.EQ, e, args[1])) {
+                        return (long) (i + 1);
+                    }
+                }
+                return 0L;
+            }
             case "split": {
                 // split(str, regex) —— 分隔符按正则解释（Hive/Spark 口径）；limit=-1 保留末尾空串，
                 // 否则 'a,b,' 会被 Java 默认行为裁成 [a, b] 而与上游数据列数对不上。
@@ -242,8 +258,9 @@ public final class ExprBuiltins {
     // ==================== 工具 ====================
 
     /**
-     * {@code array_prefix} 的第一个参数：引擎数组（{@link java.util.Collection}）或 JSON 数组文本。
-     * 返回元素文本列表（NULL 元素保留为 null，由调用方决定丢弃）；无法识别时抛出可读错误。
+     * {@code array_prefix / array_contains} 的第一个参数：引擎数组（{@link java.util.Collection}）
+     * 或 JSON 数组文本。返回元素文本列表（NULL 元素保留为 null，由调用方决定丢弃）；
+     * 无法识别时抛出可读错误。
      */
     private static List<String> stringArrayArg(String fn, Object v) {
         if (v instanceof java.util.Collection<?> c) {

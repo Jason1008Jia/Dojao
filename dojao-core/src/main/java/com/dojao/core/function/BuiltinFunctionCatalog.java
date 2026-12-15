@@ -105,6 +105,7 @@ public final class BuiltinFunctionCatalog {
                     "JSON 数组按多个 key 取值并用分隔符拼成字符串数组 json_array_explode_with_separator(arr, sep, '$.k1', ...)"),
             Map.entry("array_prefix", "数组每元素按分隔符取前 N 段 → 新数组 array_prefix(arr, delim, n)（不足 N 段的元素丢弃）"),
             Map.entry("size", "数组长度 size(arr)（字符串长度用 length）"),
+            Map.entry("array_contains", "元素在数组中的位置（从 1 起）array_contains(arr, value)（不存在 → 0）"),
             // —— 聚合（与 *AggregateFunction.display() / canonicalAggregateName 对齐）——
             Map.entry("count", "计数 count(*) / count(col)"),
             Map.entry("count_distinct", "去重计数 count(distinct x)"),
