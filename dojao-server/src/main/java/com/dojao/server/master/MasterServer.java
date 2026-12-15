@@ -200,10 +200,13 @@ public class MasterServer {
         // 同时把引擎的 MetaStore 一并注入 —— UI 的目录树 / EXPLAIN 必须读引擎自己的注册表
         // （UI 侧另起一套 MetaStore 会写出分叉的 catalog，见 DojaoUiApp 类注释）。需在 start() 之前 bind。
         UiQueryMonitor monitor = new UiQueryMonitor(querySvc);
+        // 全量导出实现：重新提交 SQL + 流式写 CSV/XLSX（文件落 system.export.dir，TTL 清理）。
+        // 由 WebUiModule.shutdown 负责 close。
+        UiQueryExporter exporter = new UiQueryExporter(querySvc);
         for (MasterModule module : modules) {
             if (module instanceof com.dojao.ui.WebUiModule web) {
-                web.bind(monitor, metaStore);
-                logger.info("WebUI 模块已绑定查询监控与元数据库");
+                web.bind(monitor, metaStore, exporter);
+                logger.info("WebUI 模块已绑定查询监控、全量导出与元数据库");
             }
         }
 

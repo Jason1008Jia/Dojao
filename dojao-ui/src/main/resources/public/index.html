@@ -212,16 +212,16 @@
                   <path d="M3 20h18"/><path d="M6 20v-7"/><path d="M11 20V6"/><path d="M16 20v-4"/>
                 </svg>出图</button>
               <button type="button" class="res-tool-btn" id="export-csv-btn"
-                      title="把当前结果导出为 CSV（含表头，UTF-8 带 BOM，Excel 打开不乱码）"
-                      onclick="exportSqlCsv()">
+                      title="导出 CSV：可选「前 500 行（当前结果）」或「全部数据（重新执行 SQL，服务端流式写文件）」"
+                      onclick="openSqlExportMenu('csv', event)">
                 <svg class="res-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                      stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M12 14.5V3.5"/><path d="M6.8 8.7 12 3.5l5.2 5.2"/>
                   <path d="M4 14.5v3.5a2.5 2.5 0 0 0 2.5 2.5h11a2.5 2.5 0 0 0 2.5-2.5v-3.5"/>
                 </svg>导出 CSV</button>
               <button type="button" class="res-tool-btn" id="export-excel-btn"
-                      title="把当前结果导出为 Excel 工作簿（.xls，Excel / WPS 双击可开）"
-                      onclick="exportSqlExcel()">
+                      title="导出 Excel：可选「前 500 行（当前结果）」或「全部数据（重新执行 SQL，服务端流式写文件）」"
+                      onclick="openSqlExportMenu('xlsx', event)">
                 <svg class="res-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                      stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M12 14.5V3.5"/><path d="M6.8 8.7 12 3.5l5.2 5.2"/>
@@ -615,6 +615,19 @@
   </div>
 </div>
 
+<!-- ========== 导出全部数据：右下角进度卡片（重新执行 SQL，服务端流式写文件）========== -->
+<div class="export-progress hidden" id="export-progress">
+  <span class="export-progress-spin"></span>
+  <span class="export-progress-text" id="export-progress-text">正在导出全部数据…</span>
+  <button type="button" class="export-progress-btn export-progress-btn-primary"
+          id="export-progress-download" style="display:none"
+          title="保存导出的文件" onclick="downloadFullExport()">下载</button>
+  <button type="button" class="export-progress-btn" id="export-progress-close"
+          style="display:none" onclick="stopFullExport()">关闭</button>
+  <button type="button" class="export-progress-cancel" id="export-progress-cancel"
+          onclick="cancelFullExport()">取消</button>
+</div>
+
 <!-- External dependency（本地 vendor，不依赖外网 CDN）-->
 <script src="vendor/vis-network.min.js"></script>
 <script src="vendor/echarts.min.js"></script>
@@ -630,6 +643,7 @@
 <script src="js/catalog.js"></script>
 <script src="js/catalog-create.js"></script>
 <script src="js/sql-highlight.js"></script>
+<script src="js/sql-colsel.js"></script>
 <script src="js/sql-autocomplete.js"></script>
 <script src="js/charts.js"></script>
 <script src="js/markdown.js"></script>

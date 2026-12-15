@@ -145,8 +145,13 @@ function ensureAppMenu() {
 
 // ---------------- 通用弹窗 ----------------
 
-/** 懒建弹窗 shell（单例）并弹出；返回 overlay 元素供调用方往 .mg-body 里写内容。 */
-function mgModal(title, bodyHtml) {
+/**
+ * 懒建弹窗 shell（单例）并弹出；返回 overlay 元素供调用方往 .mg-body 里写内容。
+ *
+ * @param {string=} headActionsHtml 右上角操作区（关闭按钮左侧）的 HTML，可省略；
+ *        需要绑事件的按钮在返回的 overlay 里按 class 查出来再绑。
+ */
+function mgModal(title, bodyHtml, headActionsHtml) {
     var overlay = document.getElementById('mg-overlay');
     if (!overlay) {
         overlay = document.createElement('div');
@@ -154,6 +159,7 @@ function mgModal(title, bodyHtml) {
         overlay.className = 'mg-overlay';
         overlay.innerHTML = '<div class="mg-modal" role="dialog" aria-modal="true">'
             + '<div class="mg-head"><span class="mg-title"></span>'
+            + '<span class="mg-head-actions"></span>'
             + '<button type="button" class="mg-close" aria-label="关闭">&times;</button></div>'
             + '<div class="mg-body"></div></div>';
         document.body.appendChild(overlay);
@@ -165,6 +171,7 @@ function mgModal(title, bodyHtml) {
         });
     }
     overlay.querySelector('.mg-title').textContent = title;
+    overlay.querySelector('.mg-head-actions').innerHTML = headActionsHtml || '';
     overlay.querySelector('.mg-body').innerHTML = bodyHtml || '';
     // 复位弹窗宽度修饰（调用方可加 mg-modal-sm 等；下次打开若不重新加就恢复默认宽度）
     overlay.querySelector('.mg-modal').className = 'mg-modal';

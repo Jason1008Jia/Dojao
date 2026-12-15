@@ -11,10 +11,11 @@ bindSqlCatalogPicker();   // 标签栏右上角的 catalog 自绘下拉（原生
 initSqlConsoles();    // 多查询控制台：装载标签模型 + 回填编辑器（须在 bindSqlEditor 之前）
 bindSqlEditor();      // 草稿记忆（刷新不丢）+ Ctrl+Z / Ctrl+Shift+Z 撤销重做
 bindSqlHighlight();   // 高亮垫层（注释灰 / 关键字蓝），须排在 initSqlConsoles（回填正文）之后
+bindSqlColSelection();   // Alt+拖拽列选择（Notepad++ 式拉直线），借用高亮垫层几何，须排在其后
 bindSqlDropZone();
 bindSqlCaretMemory();
 bindSqlAutocomplete();   // 字段/表补全：边打字边弹 + Ctrl+Space，元数据首次触发时预取缓存
-bindSqlResultContextMenu();   // 结果表右键：复制列名 / 复制当前数据 / 复制全部数据
+bindSqlResultContextMenu();   // 结果表右键：复制列名 / 复制一列数据 / 复制当前数据 / 复制一行 / 复制全部数据
 bindSqlSplitter();
 bindAiInputAutoGrow();
 bindAiChat();           // AI 页：发送按钮 + Ctrl+Enter → /api/ai/chat

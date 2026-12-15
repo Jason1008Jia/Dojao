@@ -27,6 +27,10 @@ import com.dojao.ui.auth.AuthStore;
 import com.dojao.ui.auth.Role;
 import com.dojao.ui.auth.User;
 import com.dojao.ui.catalog.CatalogCreateSupport;
+import com.dojao.ui.export.ExportFile;
+import com.dojao.ui.export.ExportStatus;
+import com.dojao.ui.export.ExportSubmit;
+import com.dojao.ui.export.QueryExport;
 import com.dojao.ui.log.LogViewer;
 import com.dojao.ui.script.SqlScriptStore;
 import com.dojao.ui.monitor.MonitorCluster;
@@ -116,6 +120,8 @@ public final class DojaoUiApp {
     private final Optimizer optimizer;
     /** 查询监控实现（可为 null = 独立预览模式，监控接口 503）。 */
     private final QueryMonitor monitor;
+    /** 全量导出实现（可为 null = 独立预览模式，/api/exports 503）。 */
+    private final QueryExport exporter;
     /**
      * 元数据库：负责 {@code /api/explain} 的语义解析，并在未绑定 monitor 时充当目录树数据源。
      *
@@ -179,10 +185,19 @@ public final class DojaoUiApp {
      * 不注册任何 catalog —— 注册表唯一权威是引擎，UI 另起一套必然分叉。</p>
      */
     public DojaoUiApp(QueryMonitor monitor, MetaStore metaStore) {
+        this(monitor, metaStore, null);
+    }
+
+    /**
+     * 在监控实现之外再注入全量导出实现（dojao-server 的 UiQueryExporter），启用 {@code /api/exports}。
+     * 未注入时导出全部数据接口返回 503（浏览器端「前 500 行」导出不受影响）。
+     */
+    public DojaoUiApp(QueryMonitor monitor, MetaStore metaStore, QueryExport exporter) {
         this.metaStore = metaStore;
         this.analyzer = new SemanticAnalyzer(metaStore);
         this.optimizer = new Optimizer();
         this.monitor = monitor;
+        this.exporter = exporter;
     }
 
     /**
@@ -334,6 +349,12 @@ public final class DojaoUiApp {
         app.post("/api/query", this::submitQuery);
         app.post("/api/query/{id}/cancel", this::cancelQuery);
         app.get("/api/query/{id}/rows", this::queryRows);
+
+        // API: 全量导出（重新执行 SQL，Master 流式写 CSV/XLSX 文件；提交 / 状态 / 取消 / 下载）
+        app.post("/api/exports", this::submitExport);
+        app.get("/api/exports/{id}", this::exportStatus);
+        app.post("/api/exports/{id}/cancel", this::cancelExport);
+        app.get("/api/exports/{id}/file", this::downloadExport);
 
         // API: AI 对话（配置读写 + 单轮提问 + ReAct 流式推理；配置持久化到 ui_ai_config）
         app.get("/api/ai/config", this::aiConfigGet);
@@ -940,6 +961,99 @@ public final class DojaoUiApp {
         int limit = Math.min(1000, Math.max(1, ctx.queryParamAsClass("limit", Integer.class).getOrDefault(200)));
         MonitorResult r = m.result(id, offset, limit);
         ctx.json(r);
+    }
+
+    // ==================== 全量导出 REST 处理器 ====================
+
+    /** 当前 QueryExport；为 null 时导出接口返回 503（独立预览模式）。 */
+    private QueryExport requireExporter(Context ctx) {
+        if (exporter == null) {
+            ctx.status(503).json(Map.of("error", "exporter not bound (standalone preview mode)"));
+            return null;
+        }
+        return exporter;
+    }
+
+    /** POST /api/exports —— body {"sql": "...", "format": "csv"|"xlsx"}，重新执行并流式导出全部数据。 */
+    private void submitExport(Context ctx) {
+        QueryExport ex = requireExporter(ctx);
+        if (ex == null) return;
+        String sql;
+        String format;
+        try {
+            Map body = json.readValue(ctx.body(), Map.class);
+            sql = body == null ? null : asString(body.get("sql"));
+            format = body == null ? null : asString(body.get("format"));
+        } catch (Exception e) {
+            ctx.status(400).json(Map.of("error", "bad request: " + e.getMessage()));
+            return;
+        }
+        if (sql == null || sql.isBlank()) {
+            ctx.status(400).json(Map.of("error", "SQL is required"));
+            return;
+        }
+        try {
+            ExportSubmit r = ex.submit(sql, format, viewerOf(ctx));
+            ctx.json(Map.of("exportId", r.exportId(), "state", r.state()));
+        } catch (IllegalArgumentException e) {
+            ctx.status(400).json(Map.of("error", e.getMessage()));
+        } catch (Exception e) {
+            log.warn("全量导出提交失败: {}", Errors.describe(e));
+            ctx.status(500).json(Map.of("error", "提交导出失败: " + Errors.describe(e)));
+        }
+    }
+
+    /** GET /api/exports/{id} —— 导出任务状态（行数随执行增长）。 */
+    private void exportStatus(Context ctx) {
+        QueryExport ex = requireExporter(ctx);
+        if (ex == null) return;
+        try {
+            ExportStatus s = ex.status(ctx.pathParam("id"), viewerOf(ctx));
+            ctx.json(Map.of("exportId", s.exportId(), "state", s.state(), "rows", s.rows(),
+                    "error", s.error() == null ? "" : s.error()));
+        } catch (IllegalArgumentException e) {
+            ctx.status(404).json(Map.of("error", e.getMessage()));
+        }
+    }
+
+    /** POST /api/exports/{id}/cancel —— 取消进行中的导出。 */
+    private void cancelExport(Context ctx) {
+        QueryExport ex = requireExporter(ctx);
+        if (ex == null) return;
+        try {
+            ex.cancel(ctx.pathParam("id"), viewerOf(ctx));
+            ctx.status(204);
+        } catch (IllegalArgumentException e) {
+            ctx.status(404).json(Map.of("error", e.getMessage()));
+        }
+    }
+
+    /** GET /api/exports/{id}/file —— 下载已完成的导出文件（流式拷贝，不整体载入内存）。 */
+    private void downloadExport(Context ctx) {
+        QueryExport ex = requireExporter(ctx);
+        if (ex == null) return;
+        ExportFile f;
+        try {
+            f = ex.file(ctx.pathParam("id"), viewerOf(ctx));
+        } catch (IllegalArgumentException e) {
+            // 未完成（仍在写）→ 409；未知 / 越权 → 404（不泄露是否存在）
+            boolean notReady = e.getMessage() != null && e.getMessage().contains("尚未完成");
+            ctx.status(notReady ? 409 : 404).json(Map.of("error", e.getMessage()));
+            return;
+        }
+        try {
+            String mime = f.fileName().endsWith(".xlsx")
+                    ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    : "text/csv; charset=utf-8";
+            ctx.header("Content-Type", mime);
+            ctx.header("Content-Disposition", contentDisposition(f.fileName()));
+            ctx.header("Content-Length", String.valueOf(Files.size(f.path())));
+            ctx.header("Cache-Control", "no-store");
+            Files.copy(f.path(), ctx.res().getOutputStream());
+        } catch (Exception e) {
+            log.debug("导出文件下载失败 id={}: {}", f.exportId(), e.getMessage());
+            ctx.status(404).json(Map.of("error", "文件不存在或已过期"));
+        }
     }
 
     // ==================== 新建 Catalog 向导 REST 处理器 ====================

@@ -1472,6 +1472,23 @@ textarea.sql-editor::placeholder { color: var(--text-faint); }
    底下垫层的字全被挡住（选中=看不出选了啥）。半透明后垫层文字透过来，选中依旧清晰。 */
 textarea.sql-editor::selection { background: rgba(37, 99, 235, 0.26); color: transparent; }
 textarea.sql-editor::-moz-selection { background: rgba(37, 99, 235, 0.26); color: transparent; }
+
+/* ---- Alt+拖拽列选区（Notepad++ 式，逻辑见 js/sql-colsel.js）----
+   色块图层：作为编辑器 body 的第一个子节点垫在**高亮垫层之下**（z-index 恒低于 pre 与 textarea），
+   半透明底色只在字形空处透出来，文字颜色不受染。位置由 JS 按垫层文本节点的实际矩形逐段摆放。 */
+.sql-colsel-layer {
+  position: absolute; top: 0; left: 0; right: 0; bottom: 0;
+  overflow: hidden; pointer-events: none; z-index: 0;
+}
+.sql-colsel-layer .sql-colsel-seg {
+  position: absolute;
+  background: rgba(37, 99, 235, 0.26);
+}
+/* 拖拽期间藏掉原生线性选区的蓝条（矩形由 JS 逐帧重画）；松手后原生选区已塌缩成光标，
+   列选区生效期间再把闪烁光标也藏掉，避免与自绘的列位竖线叠成双光标 */
+.sql-editor-body.sql-colsel-dragging textarea.sql-editor::selection { background: transparent; }
+.sql-editor-body.sql-colsel-dragging textarea.sql-editor::-moz-selection { background: transparent; }
+.sql-editor-body.sql-colsel-active textarea.sql-editor { caret-color: transparent; }
 /* 输入法组字期间：垫层让位，textarea 拿回自带颜色（组字串还没进 value，垫层画不出来） */
 .sql-editor-body.sql-composing pre.sql-highlight { visibility: hidden; }
 .sql-editor-body.sql-composing textarea.sql-editor { color: var(--text); }
@@ -2359,10 +2376,14 @@ textarea.sql-editor::-moz-selection { background: rgba(37, 99, 235, 0.26); color
   border-radius: var(--radius); box-shadow: var(--shadow-3);
 }
 .mg-head {
-  display: flex; align-items: center; justify-content: space-between;
+  display: flex; align-items: center;
   padding: 14px 18px; border-bottom: 1px solid var(--line-soft); background: var(--bg2);
 }
-.mg-title { font-size: 14px; font-weight: 600; color: var(--text); }
+.mg-title { flex: 1 1 auto; min-width: 0; font-size: 14px; font-weight: 600; color: var(--text); }
+/* 右上角操作区（如数据明细的「复制数据」）：空时不占位 */
+.mg-head-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; margin-right: 8px; }
+.mg-head-actions:empty { display: none; }
+.mg-head-actions .mg-btn { padding: 5px 12px; font-size: 12px; }
 .mg-close {
   border: none; background: transparent; color: var(--text-faint);
   font-size: 22px; line-height: 1; cursor: pointer; padding: 0 4px;
@@ -2716,5 +2737,47 @@ textarea.sql-editor::-moz-selection { background: rgba(37, 99, 235, 0.26); color
 .cc-btn-ghost { background: transparent; }
 .cc-btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .cc-btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover); border-color: var(--accent-hover); color: #fff;
+}
+
+/* ==================== 导出全部数据：右下角进度卡片 ==================== */
+.export-progress {
+  position: fixed; right: 24px; bottom: 24px; z-index: 4000;
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 14px; border-radius: var(--radius);
+  background: var(--bg1); color: var(--text);
+  border: 1px solid var(--line); box-shadow: var(--shadow-3);
+  font-size: 13px;
+}
+.export-progress.hidden { display: none; }
+.export-progress-spin {
+  width: 14px; height: 14px; flex: 0 0 auto;
+  border: 2px solid var(--accent-soft); border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: export-progress-spin .8s linear infinite;
+}
+@keyframes export-progress-spin { to { transform: rotate(360deg); } }
+.export-progress-text { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 完成态要显示完整文件名（含扩展名），文字区放宽 */
+.export-progress.done .export-progress-text { max-width: 520px; }
+.export-progress-cancel {
+  flex: 0 0 auto; padding: 4px 10px;
+  border: 1px solid var(--line); border-radius: var(--radius-xs);
+  background: var(--bg1); color: var(--text-dim);
+  font-family: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.export-progress-cancel:hover { border-color: var(--err); color: var(--err); }
+/* 完成后卡片上的「下载 / 关闭」按钮（进行中隐藏） */
+.export-progress-btn {
+  flex: 0 0 auto; padding: 4px 10px;
+  border: 1px solid var(--line); border-radius: var(--radius-xs);
+  background: var(--bg1); color: var(--text-dim);
+  font-family: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.export-progress-btn:hover { border-color: var(--accent); color: var(--accent); }
+.export-progress-btn-primary {
+  background: var(--accent); border-color: var(--accent); color: #fff;
+}
+.export-progress-btn-primary:hover {
   background: var(--accent-hover); border-color: var(--accent-hover); color: #fff;
 }

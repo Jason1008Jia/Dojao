@@ -3306,7 +3306,7 @@ function renderSqlTable(r) {
         var cls = 'th-sort' + (active ? (sqlSortDir > 0 ? ' asc' : ' desc') : '');
         ths += '<th class="' + cls + '" data-col="' + i + '" data-name="' + esc(view.cols[i]) + '"'
             + ' onclick="sortSqlResult(' + i + ')"'
-            + ' title="\u70b9\u51fb\u6392\u5e8f\uff1a\u5347\u5e8f \u2192 \u964d\u5e8f \u2192 \u53d6\u6d88\uff1b\u53f3\u952e\u590d\u5236\u5217\u540d">'
+            + ' title="\u70b9\u51fb\u6392\u5e8f\uff1a\u5347\u5e8f \u2192 \u964d\u5e8f \u2192 \u53d6\u6d88\uff1b\u53f3\u952e\u590d\u5236\u5217\u540d / \u5217\u6570\u636e">'
             + esc(view.cols[i]) + '<span class="sort-ico">\u25b2</span></th>';
     }
     headEl.innerHTML = '<tr>' + ths + '</tr>';
@@ -3372,14 +3372,32 @@ function openRowDetail(idx) {
     if (!row) return;
     var cols = view.cols;
     var tbody = '';
+    // 复制快照在开弹窗时生成（与弹窗所见一致）；之后结果刷新也不影响已打开的这份
+    var copyLines = [];
     for (var i = 0; i < cols.length; i++) {
         tbody += '<tr><th>' + esc(cols[i]) + '</th><td>' + rowDetailValue(row[i]) + '</td></tr>';
+        var v = (row[i] === undefined || row[i] === null) ? 'NULL' : row[i];
+        // TSV 没法转义制表符 / 换行：与结果区复制口径一致，替换成空格保证两列不错位
+        copyLines.push(String(cols[i]).replace(/[\t\r\n]+/g, ' ')
+            + '\t' + String(v).replace(/[\t\r\n]+/g, ' '));
     }
     var body = '<div class="row-detail-table-wrap"><table class="row-detail-table"><tbody>'
         + tbody + '</tbody></table></div>';
-    mgModal('\u6570\u636e\u660e\u7ec6 \u00b7 \u7b2c ' + (idx + 1) + ' \u884c', body);
-    var modal = document.querySelector('#mg-overlay .mg-modal');
+    var overlay = mgModal('数据明细 · 第 ' + (idx + 1) + ' 行', body,
+        '<button type="button" class="mg-btn row-detail-copy-btn"'
+        + ' title="复制全部字段与值（制表符分隔，可直接粘进 Excel）">'
+        + '复制数据</button>');
+    var modal = overlay.querySelector('.mg-modal');
     if (modal) modal.classList.add('mg-modal-wide');
+    var copyBtn = overlay.querySelector('.row-detail-copy-btn');
+    if (copyBtn) {
+        copyBtn.onclick = function () {
+            copyText(copyLines.join('\n'), function (okFlag) {
+                showToast(okFlag ? '已复制第 ' + (idx + 1) + ' 行明细（'
+                    + copyLines.length + ' 个字段）' : '复制失败');
+            });
+        };
+    }
 }
 
 // ---------------- 结果手动出图（ECharts）----------------
@@ -3703,6 +3721,295 @@ function exportSqlExcel() {
     showToast('已导出 Excel（' + view.rows.length + ' 行，含表头）');
 }
 
+// ---------------- 导出全部数据（重新执行 SQL，Master 流式写文件）----------------
+
+/**
+ * 导出按钮菜单：两种选择 ——
+ *   「导出前 500 行（当前结果）」= 原来的浏览器端导出（预览就是 500 行）；
+ *   「导出全部数据（重新执行 SQL）」= 服务端重新跑一遍原 SQL，逐块追加进 CSV/XLSX 文件。
+ *
+ * <p>「全部」有三个前置条件（不满足时菜单项置灰并附原因）：本次有结果、当前控制台的
+ * {@code preview.lastSqlText} 非空（全局镜像可能属于别的控制台）、单条 SELECT/WITH 语句
+ * —— 导出等于重放 SQL，绝不能重放写语句或多语句脚本。</p>
+ *
+ * @param {string} format 'csv' | 'xlsx'
+ * @param {Event} ev 按钮点击事件（取鼠标坐标弹菜单）
+ */
+function openSqlExportMenu(format, ev) {
+    if (ev) ev.preventDefault();
+    var x = ev && ev.clientX ? ev.clientX : 0;
+    var y = ev && ev.clientY ? ev.clientY : 0;
+    if (!x && !y && ev && ev.target && ev.target.getBoundingClientRect) {
+        // 键盘触发（无鼠标坐标）：落在按钮下方
+        var r = ev.target.getBoundingClientRect();
+        x = Math.max(4, r.left);
+        y = r.bottom + 4;
+    }
+    var hasRows = !!(sqlLastResult && sqlLastResult.rows && sqlLastResult.rows.length);
+    var p = activePreview();
+    var fullSql = (p && p.lastSqlText) ? String(p.lastSqlText) : '';
+    var fullReason = '';
+    if (!hasRows) {
+        fullReason = '没有可导出的结果';
+    } else if (!fullSql) {
+        fullReason = '找不到本次查询的 SQL（当前控制台没有执行记录）';
+    } else if ((p.batchCount || 0) > 1) {
+        fullReason = '批量提交（多条语句）不支持，请只执行一条 SELECT';
+    } else {
+        var kw = exportFirstKeyword(fullSql);
+        if (kw !== 'SELECT' && kw !== 'WITH') fullReason = '仅支持 SELECT / WITH 查询';
+    }
+    showContextMenu([
+        {
+            label: '导出前 500 行（当前结果）',
+            disabled: !hasRows,
+            onClick: function () {
+                if (format === 'xlsx') exportSqlExcel(); else exportSqlCsv();
+            }
+        },
+        { sep: true },
+        {
+            label: '导出全部数据（重新执行 SQL）' + (fullReason ? ' — ' + fullReason : ''),
+            disabled: !!fullReason,
+            onClick: function () { startFullExport(format, fullSql); }
+        }
+    ], x, y);
+}
+
+/** 剥掉前导空白 / 行注释 / 块注释后的首关键字（大写），与服务端同一个口径。 */
+function exportFirstKeyword(sql) {
+    var s = String(sql || '');
+    var i = 0, n = s.length;
+    while (i < n) {
+        var c = s.charAt(i);
+        if (/\s/.test(c)) { i++; continue; }
+        if (c === '-' && s.charAt(i + 1) === '-') {
+            while (i < n && s.charAt(i) !== '\n') i++;
+            continue;
+        }
+        if (c === '/' && s.charAt(i + 1) === '*') {
+            i += 2;
+            while (i < n - 1 && !(s.charAt(i) === '*' && s.charAt(i + 1) === '/')) i++;
+            i = Math.min(n, i + 2);
+            continue;
+        }
+        break;
+    }
+    var start = i;
+    while (i < n && /[A-Za-z_]/.test(s.charAt(i))) i++;
+    return s.slice(start, i).toUpperCase();
+}
+
+/** 全量导出单例：进行中 {exportId, format, timer, rows}；完成后 done=true 保留卡片供下载。 */
+var fullExport = null;
+
+/**
+ * 提交「导出全部数据」：POST /api/exports 后每秒轮询状态，右下角卡片显示已处理行数；
+ * 完成 → 卡片留在原地显示文件名 +「下载」按钮（用户点下载才保存，可选保存位置）；
+ * 失败 → <b>数据区报错卡片</b>（不允许静默）；取消 → toast。
+ * 注意<b>不加</b> auto LIMIT —— 要的就是全量。
+ */
+function startFullExport(format, sql) {
+    if (fullExport) {
+        if (!fullExport.done) { showToast('已有导出任务在进行中'); return; }
+        stopFullExport();   // 关掉上一次的完成卡片，开始新导出
+    }
+    // 与提交查询同一套两段式表名补全（catalog 默认下拉）；不追加 LIMIT
+    var sentSql = (typeof completeCatalogQualifiers === 'function')
+        ? completeCatalogQualifiers(sql) : sql;
+    showExportProgress('正在提交导出…');
+    httpPost('/api/exports', { sql: sentSql, format: format })
+        .then(function (r) {
+            fullExport = {
+                exportId: r.exportId, format: format, timer: null, rows: 0,
+                done: false, fileName: ''
+            };
+            showExportProgress('导出准备中…');
+            fullExport.timer = setInterval(pollFullExport, 1000);
+            pollFullExport();
+        })
+        .catch(function (err) {
+            hideExportProgress();
+            reportExportFailure('导出提交失败：'
+                + oneLine(err && err.message ? err.message : err, 200));
+        });
+}
+
+/**
+ * 导出失败的统一出口：错误写进<b>数据区</b>的报错卡片（与查询错误同屏同位，不会像
+ * toast 那样几秒后消失），再补一条轻提示。提交失败 / 执行失败 / 状态查询失败都走这里 ——
+ * 例如 Excel 超过单表行数上限时，用户必须在数据区看到「改用 CSV」的提示。
+ */
+function reportExportFailure(message) {
+    showSqlError(message, '');
+    showToast(oneLine(message, 100));
+}
+
+/** 轮询一次导出状态（1s 周期）。 */
+function pollFullExport() {
+    if (!fullExport) return;
+    var job = fullExport;
+    httpGet('/api/exports/' + encodeURIComponent(job.exportId))
+        .then(function (st) {
+            if (fullExport !== job || job.done) return;   // 已结束 / 被新任务替换
+            job.rows = st.rows || 0;
+            if (st.state === 'FINISHED') {
+                if (job.timer) { clearInterval(job.timer); job.timer = null; }
+                job.done = true;
+                job.fileName = 'dojao-export-' + job.exportId + '.' + job.format;
+                showExportDone(job);
+                showToast('导出完成：' + fmtRows(job.rows) + ' 行，点右下角「下载」保存文件');
+            } else if (st.state === 'FAILED' || st.state === 'CANCELED') {
+                stopFullExport();
+                if (st.state === 'CANCELED') {
+                    showToast('导出已取消');
+                } else {
+                    // 执行失败（Excel 超单表上限 / 写文件失败 / 查询失败）→ 数据区，不允许静默
+                    reportExportFailure('导出 ' + (job.format === 'xlsx' ? 'Excel' : 'CSV')
+                        + ' 失败（已写 ' + fmtRows(job.rows) + ' 行）：' + (st.error || '未知错误'));
+                }
+            } else {
+                showExportProgress('正在导出全部数据…已处理 ' + fmtRows(job.rows) + ' 行');
+            }
+        })
+        .catch(function (err) {
+            if (fullExport !== job || job.done) return;
+            stopFullExport();
+            reportExportFailure('导出状态查询失败：'
+                + oneLine(err && err.message ? err.message : err, 160));
+        });
+}
+
+/** 取消进行中的导出（先置服务端取消位，再收本地轮询）。 */
+function cancelFullExport() {
+    if (!fullExport || fullExport.done) return;   // 已完成的卡片只提供下载 / 关闭
+    var job = fullExport;
+    showExportProgress('正在取消…');
+    httpPost('/api/exports/' + encodeURIComponent(job.exportId) + '/cancel')
+        .then(function () {
+            if (fullExport !== job) return;
+            stopFullExport();
+            showToast('导出已取消');
+        })
+        .catch(function () {
+            if (fullExport !== job) return;
+            stopFullExport();
+            showToast('取消失败');
+        });
+}
+
+/** 收尾：停轮询、隐藏卡片（进行中取消 / 完成后点「关闭」都走这里）。 */
+function stopFullExport() {
+    if (fullExport && fullExport.timer) clearInterval(fullExport.timer);
+    fullExport = null;
+    hideExportProgress();
+}
+
+/**
+ * 保存已完成的导出文件（必须由用户点击「下载」触发 —— 轮询回调里自动点锚点会被
+ * 浏览器当非手势下载拦截，而且用户完全感知不到文件去了哪）。
+ * 支持 File System Access API 的浏览器弹「另存为」让用户自选位置；否则退回普通下载。
+ */
+function downloadFullExport() {
+    if (!fullExport || !fullExport.done) return;
+    var job = fullExport;
+    var url = '/api/exports/' + encodeURIComponent(job.exportId) + '/file';
+    if (window.showSaveFilePicker) {
+        var xlsx = job.format === 'xlsx';
+        window.showSaveFilePicker({
+            suggestedName: job.fileName,
+            types: [xlsx
+                ? { description: 'Excel 工作簿',
+                    accept: { 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['.xlsx'] } }
+                : { description: 'CSV 文件', accept: { 'text/csv': ['.csv'] } }]
+        }).then(function (handle) {
+            return handle.createWritable().then(function (writable) {
+                return fetch(url, { credentials: 'same-origin' })
+                    .then(function (resp) {
+                        if (!resp.ok) {
+                            throw new Error(resp.status === 409
+                                ? '导出文件已过期（服务端只保留 2 小时），请重新导出'
+                                : '下载失败（HTTP ' + resp.status + '）');
+                        }
+                        // 流式写盘（大文件不整份进浏览器内存）；pipeTo 完成时自动 close
+                        if (resp.body && typeof resp.body.pipeTo === 'function') {
+                            return resp.body.pipeTo(writable);
+                        }
+                        return resp.blob().then(function (blob) {
+                            return writable.write(blob).then(function () { return writable.close(); });
+                        });
+                    })
+                    .catch(function (err) {
+                        // 失败时主动 abort，别在用户选的位置留下半成品
+                        return writable.abort().catch(function () {}).then(function () { throw err; });
+                    });
+            }).then(function () {
+                showToast('已保存：' + job.fileName);
+            }, function (err) {
+                var msg = (err && err.message) ? String(err.message) : String(err);
+                if (!/^(导出文件|下载失败|保存失败)/.test(msg)) msg = '保存失败：' + msg;
+                reportExportFailure(oneLine(msg, 200));
+            });
+        }, function (err) {
+            if (err && err.name === 'AbortError') return;   // 用户在「另存为」里点了取消
+            fallbackExportDownload(job);   // 权限 / 环境不支持 → 退回浏览器下载栏
+        });
+    } else {
+        fallbackExportDownload(job);
+    }
+}
+
+/** 不支持自选保存位置时的退路：锚点下载 + 明确告诉用户文件名和去哪找。 */
+function fallbackExportDownload(job) {
+    var a = document.createElement('a');
+    a.href = '/api/exports/' + encodeURIComponent(job.exportId) + '/file';
+    a.download = job.fileName;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    // 有的浏览器把「点下载链接」先按一次页面跳转处理，会先弹页面的刷新守卫
+    // （「离开此网站？」）——下载不是离开页面，临时放行，1 秒后恢复守卫
+    window.__dojaoAllowUnload = true;
+    a.click();
+    a.remove();
+    setTimeout(function () { window.__dojaoAllowUnload = false; }, 1000);
+    showToast('已开始下载「' + job.fileName + '」，请到浏览器下载栏查看');
+}
+
+/** 进度卡片两种形态：进行中 = 转圈 + 取消；已完成 = 下载 + 关闭。 */
+function setExportProgressMode(done) {
+    var box = document.getElementById('export-progress');
+    var spin = document.querySelector('#export-progress .export-progress-spin');
+    var cancel = document.getElementById('export-progress-cancel');
+    var dl = document.getElementById('export-progress-download');
+    var close = document.getElementById('export-progress-close');
+    if (box) box.classList.toggle('done', !!done);
+    if (spin) spin.style.display = done ? 'none' : '';
+    if (cancel) cancel.style.display = done ? 'none' : '';
+    if (dl) dl.style.display = done ? '' : 'none';
+    if (close) close.style.display = done ? '' : 'none';
+}
+
+/** 导出完成：卡片原地切换为「已完成」形态，显示文件名与行数，等用户点「下载」。 */
+function showExportDone(job) {
+    showExportProgress('导出完成 · ' + fmtRows(job.rows) + ' 行 · ' + job.fileName);
+    setExportProgressMode(true);
+    var t = document.getElementById('export-progress-text');
+    if (t) t.title = job.fileName;
+}
+
+function showExportProgress(text) {
+    var box = document.getElementById('export-progress');
+    var t = document.getElementById('export-progress-text');
+    if (t) { t.textContent = text; t.title = ''; }
+    if (box) box.classList.remove('hidden');
+    setExportProgressMode(false);
+}
+
+function hideExportProgress() {
+    var box = document.getElementById('export-progress');
+    if (box) box.classList.add('hidden');
+}
+
 // ---------------- 结果区右键菜单：复制列名 / 复制数据 ----------------
 
 /** 复制全部数据（制表符分隔：粘进 Excel / 飞书 / 钉钉表格直接就是一张表）。 */
@@ -3726,9 +4033,43 @@ function copyAllResultData() {
     });
 }
 
+/** 复制一列数据：按当前显示顺序（含排序 / 列转行）一行一个值，不含表头。 */
+function copyResultColumn(colIdx) {
+    var view = sqlResultView();
+    if (colIdx < 0 || colIdx >= view.width || !view.rows.length) {
+        showToast('没有可复制的数据');
+        return;
+    }
+    var lines = view.rows.map(function (row) {
+        var v = (row && row[colIdx] !== undefined && row[colIdx] !== null) ? row[colIdx] : '';
+        // 同「复制全部数据」：换行 / 制表符会破坏「一行一个值」，替换成空格
+        return String(v).replace(/[\t\r\n]+/g, ' ');
+    });
+    copyText(lines.join('\n'), function (okFlag) {
+        showToast(okFlag ? '已复制该列 ' + lines.length + ' 个值' : '复制失败');
+    });
+}
+
+/** 复制一行数据：制表符分隔（粘进 Excel / 飞书 / 钉钉表格直接是一行）。 */
+function copyResultRow(rowIdx) {
+    var view = sqlResultView();
+    var row = view.rows[rowIdx];
+    if (!row || !view.width) { showToast('没有可复制的数据'); return; }
+    var cells = [];
+    for (var i = 0; i < view.width; i++) {
+        var v = (row[i] !== undefined && row[i] !== null) ? row[i] : '';
+        cells.push(String(v).replace(/[\t\r\n]+/g, ' '));
+    }
+    copyText(cells.join('\t'), function (okFlag) {
+        showToast(okFlag
+            ? '已复制第 ' + (rowIdx + 1) + ' 行（' + cells.length + ' 列，可直接粘进 Excel）'
+            : '复制失败');
+    });
+}
+
 /**
  * 给结果表挂右键菜单（事件委托，绑一次即可 —— 表格 innerHTML 每秒都在重建）：
- * 表头 → 复制列名；数据格 → 复制当前数据 / 复制全部数据。
+ * 表头 → 复制列名 / 复制一列数据；数据格 → 复制当前数据 / 复制一行 / 复制全部数据。
  */
 function bindSqlResultContextMenu() {
     var wrap = document.getElementById('sql-result-wrap');
@@ -3757,20 +4098,28 @@ function bindSqlResultContextMenu() {
         if (th) {
             e.preventDefault();
             var name = th.getAttribute('data-name') || '';
-            showContextMenu([{
-                label: '复制列名',
-                onClick: function () {
-                    copyText(name, function (ok) {
-                        showToast(ok ? '已复制列名：' + name : '复制失败');
-                    });
-                }
-            }], e.clientX, e.clientY);
+            var colIdx = parseInt(th.getAttribute('data-col'), 10);
+            showContextMenu([
+                {
+                    label: '复制列名',
+                    onClick: function () {
+                        copyText(name, function (ok) {
+                            showToast(ok ? '已复制列名：' + name : '复制失败');
+                        });
+                    }
+                },
+                { label: '复制一列数据', onClick: function () { copyResultColumn(colIdx); } }
+            ], e.clientX, e.clientY);
             return;
         }
         var td = t.closest('td.res-cell');
         if (!td) return;
         e.preventDefault();
         var val = td.textContent;
+        // 行号不从 DOM 属性读（渲染时没写 data-row）：取 <tr> 在 tbody 里的位置，
+        // 与渲染循环的 idx 同源；排序 / 列转行后也仍是屏幕上当前看到的这一行。
+        var tr = td.parentNode;
+        var rowIdx = Array.prototype.indexOf.call(tr.parentNode.children, tr);
         showContextMenu([
             {
                 label: '复制当前数据',
@@ -3778,8 +4127,25 @@ function bindSqlResultContextMenu() {
                     copyText(val, function (ok) { showToast(ok ? '已复制该单元格' : '复制失败'); });
                 }
             },
+            { label: '复制一行', onClick: function () { copyResultRow(rowIdx); } },
             { label: '复制全部数据', onClick: copyAllResultData }
         ], e.clientX, e.clientY);
+    });
+
+    // 点击数据行任意位置 → 打开该行「数据明细」（与行首 show detail 按钮同一个弹窗）。
+    // 表格每秒重建，只能事件委托；拖选单元格文本后 mouseup 也会冒泡出 click，
+    // 此时用户是在选区，不抢着弹窗。
+    wrap.addEventListener('click', function (e) {
+        var t = e.target;
+        if (!t || !t.closest) return;
+        if (t.closest('button, a, input, select, textarea')) return;  // show detail 按钮自带 onclick
+        var tr = t.closest('tbody tr');
+        if (!tr) return;
+        var sel = window.getSelection && window.getSelection();
+        if (sel && !sel.isCollapsed && sel.toString() !== '') return;
+        var rowIdx = Array.prototype.indexOf.call(tr.parentNode.children, tr);
+        if (rowIdx < 0) return;
+        openRowDetail(rowIdx);
     });
 }
 
@@ -4032,6 +4398,8 @@ function bindSqlEditor() {
 
     /** 跳到栈中第 i 个快照（撤销 / 重做共用）。 */
     function applyAt(i) {
+        // 撤销/重做不派发 input 事件，列选区的行列号会指向旧文本 → 先清掉
+        if (typeof sqlColSelClear === 'function') sqlColSelClear();
         idx = i;
         var s = stack[i];
         input.value = s.v;
@@ -4072,12 +4440,16 @@ function bindSqlEditor() {
     // 右键：剪切 / 复制 / 粘贴 / 全选 + 保存当前控制台为命名脚本（用户私有，见 manage.js「SQL 脚本管理」）
     input.addEventListener('contextmenu', function (e) {
         e.preventDefault();
-        var hasSel = input.selectionStart !== input.selectionEnd;
+        var hasSel = input.selectionStart !== input.selectionEnd
+                || (typeof sqlColSelActive === 'function' && sqlColSelActive());
         showContextMenu([
             { label: '剪切', disabled: !hasSel, onClick: function () { cutSqlSelection(input); } },
             { label: '复制', disabled: !hasSel, onClick: function () { copySqlSelection(input); } },
             { label: '粘贴', onClick: function () { pasteIntoSqlEditor(input); } },
-            { label: '全选', onClick: function () { input.focus(); input.select(); } },
+            { label: '全选', onClick: function () {
+                if (typeof sqlColSelClear === 'function') sqlColSelClear();
+                input.focus(); input.select();
+            } },
             { sep: true },
             { label: '保存当前 SQL 文件', onClick: saveSqlScript }
         ], e.clientX, e.clientY);
@@ -4099,6 +4471,7 @@ function bindSqlEditor() {
     // 且**不派发 input 事件**——否则切标签会被 onChanged 记成一次编辑，把新控制台误标成脏。
     window.sqlEditorController = {
         reset: function (text) {
+            if (typeof sqlColSelClear === 'function') sqlColSelClear();   // 换控制台 / 载脚本 → 列选区作废
             input.value = (text == null ? '' : text);
             stack = [snapshotSqlEditor(input)];
             idx = 0;
@@ -4130,16 +4503,24 @@ function saveSqlScript() {
     saveConsoleToScript(activeConsole());
 }
 
-/** 编辑器「复制」：有选区复制选区，无选区复制全文。 */
+/** 编辑器「复制」：列选区生效时只复制矩形内容；否则有选区复制选区，无选区复制全文。 */
 function copySqlSelection(input) {
+    if (typeof sqlColSelActive === 'function' && sqlColSelActive()) {
+        sqlColSelCopy();
+        return;
+    }
     var sel = input.value.slice(input.selectionStart, input.selectionEnd);
     copyText(sel || input.value, function (ok) {
         showToast(ok ? (sel ? '已复制选中 SQL' : '已复制全部 SQL') : '复制失败');
     });
 }
 
-/** 编辑器「剪切」：先写剪贴板，成功后再删选区（剪贴板失败时不动内容）。 */
+/** 编辑器「剪切」：列选区生效时按矩形逐行删；否则先写剪贴板，成功后再删选区（剪贴板失败时不动内容）。 */
 function cutSqlSelection(input) {
+    if (typeof sqlColSelActive === 'function' && sqlColSelActive()) {
+        sqlColSelCut();
+        return;
+    }
     var sel = input.value.slice(input.selectionStart, input.selectionEnd);
     if (!sel) return;
     copyText(sel, function (ok) {
@@ -4158,6 +4539,11 @@ function pasteIntoSqlEditor(input) {
     input.focus();
     navigator.clipboard.readText().then(function (text) {
         if (text) {
+            if (typeof sqlColSelActive === 'function' && sqlColSelActive()) {
+                sqlColSelPasteText(text);   // 列选区生效 → 逐行插入 / 一一对应
+                showToast('已粘贴');
+                return;
+            }
             replaceSqlSelection(input, text);
             showToast('已粘贴');
         }
