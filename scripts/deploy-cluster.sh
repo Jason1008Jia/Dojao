@@ -66,17 +66,40 @@ log "1/6 解压 $TARBALL_NAME 到 /opt/module/"
 
 TARBALL="${1:-${TARBALL:-}}"
 if [ -z "$TARBALL" ]; then
+    # 多份同名 tar 并存时取「最新修改」的那份：旧版固定先选 /opt/software，
+    # 新包传到 $PWD / $HOME 时会被 /opt/software 里的旧包静默顶替（解压出旧 jar）。
+    best=""
+    best_m=0
     for cand in "/opt/software/$TARBALL_NAME" "$PWD/$TARBALL_NAME" "$HOME/$TARBALL_NAME"; do
         if [ -f "$cand" ]; then
-            TARBALL="$cand"
-            break
+            m=$(stat -c %Y "$cand" 2>/dev/null || echo 0)
+            if [ -z "$best" ] || [ "$m" -gt "$best_m" ]; then
+                best="$cand"
+                best_m="$m"
+            fi
         fi
     done
+    TARBALL="$best"
 fi
 [ -n "$TARBALL" ] || die "找不到 $TARBALL_NAME（用法：$0 /path/$TARBALL_NAME 或 TARBALL=... $0）"
 [ -f "$TARBALL" ] || die "tar 包不存在：$TARBALL"
 [ -d /opt/module ] || die "/opt/module 不存在"
 [ -w /opt/module ] || die "/opt/module 不可写 —— 请用 root 直接执行（别用 sudo，会丢失 ssh 密钥上下文）"
+
+# 文件名里的版本号（dojao-0.1.0.tar.gz → 0.1.0），用于核对 jar 名
+VER="${TARBALL_NAME#dojao-}"
+VER="${VER%.tar.gz}"
+
+# 解压前先核对 tar 内容：包不对 / 上传不完整时不删旧目录，直接停
+echo "  使用 tar 包：$TARBALL"
+ls -l "$TARBALL" | sed 's/^/    /'
+TAR_LIST=$(tar -tzf "$TARBALL") || die "tar 包无法读取（损坏或上传不完整）：$TARBALL"
+printf '%s\n' "$TAR_LIST" | grep -qx "dojao/bin/dojao" \
+    || die "tar 包缺少 dojao/bin/dojao（不是 Dojao 分发包？）：$TARBALL"
+printf '%s\n' "$TAR_LIST" | grep -qx "dojao/lib/dojao-core-${VER}.jar" \
+    || die "tar 包缺少 dojao/lib/dojao-core-${VER}.jar（打包/上传不完整？）：$TARBALL"
+printf '%s\n' "$TAR_LIST" | grep -qx "dojao/lib/dojao-server-${VER}.jar" \
+    || die "tar 包缺少 dojao/lib/dojao-server-${VER}.jar（打包/上传不完整？）：$TARBALL"
 
 # 只允许删这一个约定路径，防手滑（DOJAO_HOME 被改坏时宁可停）
 [ "$DOJAO_HOME" = "/opt/module/dojao" ] || die "内部错误：DOJAO_HOME=$DOJAO_HOME 不是约定路径，拒绝删除"
@@ -86,6 +109,27 @@ if [ -e "$DOJAO_HOME" ]; then
 fi
 tar -xzf "$TARBALL" -C /opt/module/
 [ -x "$BIN" ] || die "解压后找不到可执行文件 $BIN（tar 包是否含顶层 dojao/ 目录？）"
+
+# 解压后核对核心 jar 真能提供启动类：bin/dojao 的 classpath 是 <home>/lib/*，
+# 缺 dojao-core jar 时启动会先报 NoClassDefFoundError: .../ResourceConfig，
+# 最后却只显示「无法解析生效角色」——在这里提前响亮失败。
+jar_has_class() {
+    local jar="$1" cls="$2"
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -Z1 "$jar" 2>/dev/null | grep -qx "$cls"
+    elif [ -x "$JAVA_HOME_VALUE/bin/jar" ]; then
+        "$JAVA_HOME_VALUE/bin/jar" tf "$jar" 2>/dev/null | grep -qx "$cls"
+    else
+        return 0
+    fi
+}
+CORE_JAR="$DOJAO_HOME/lib/dojao-core-${VER}.jar"
+SERVER_JAR="$DOJAO_HOME/lib/dojao-server-${VER}.jar"
+[ -f "$CORE_JAR" ] || die "解压后缺少 $CORE_JAR（tar 包不完整？）"
+jar_has_class "$CORE_JAR" "com/dojao/core/config/ResourceConfig.class" \
+    || die "解压后的 $CORE_JAR 缺少 ResourceConfig.class（jar 损坏或被截断？）"
+jar_has_class "$SERVER_JAR" "com/dojao/server/ClusterMain.class" \
+    || die "解压后的 $SERVER_JAR 缺少 ClusterMain.class（jar 损坏或被截断？）"
 ok "已解压：$DOJAO_HOME"
 
 # ==================== 2/6 bin/dojao 注入 JAVA_HOME ====================
